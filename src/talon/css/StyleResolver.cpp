@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cctype>
 #include <format>
+#include <tuple>
 #include <ostream>
 
 namespace talon::css {
@@ -73,6 +74,9 @@ bool containsWord(std::string_view list, std::string_view word)
     return found;
 }
 
+// The hovered elements, while a StyleResolver computes styles.
+thread_local const std::unordered_set<const Element*>* t_hovered = nullptr;
+
 bool matchesSimple(const SimpleSelector& s, const Element& e)
 {
     using Type = SimpleSelector::Type;
@@ -124,6 +128,8 @@ bool matchesSimple(const SimpleSelector& s, const Element& e)
                 return c->type() == dom::NodeType::Comment
                     || (c->isText() && static_cast<const dom::Text&>(*c).data().empty());
             });
+        if (s.name == "hover")
+            return t_hovered && t_hovered->contains(&e);
         if (s.name == "link" || s.name == "any-link")
             return (e.tagName() == "a" || e.tagName() == "area") && e.hasAttribute("href");
         if (s.name == "not")
@@ -877,6 +883,13 @@ void StyleResolver::index(const Rule& rule, Origin origin)
 {
     size_t order = m_ruleCount++;
     for (const Selector& selector : rule.selectors) {
+        for (const CompoundSelector& compound : selector.compounds) {
+            bool hasHover = std::any_of(compound.parts.begin(), compound.parts.end(), [](const auto& p) {
+                return p.type == SimpleSelector::Type::PseudoClass && p.name == "hover";
+            });
+            if (hasHover)
+                m_hoverCompounds.push_back(&compound);
+        }
         Entry entry { &selector, &rule, origin, order };
         const auto& rightmost = selector.compounds.back().parts;
         auto find = [&](SimpleSelector::Type type) {
@@ -905,6 +918,11 @@ void StyleResolver::index(const Rule& rule, Origin origin)
 ComputedStyle StyleResolver::computeStyle(const Element& element, const ComputedStyle* parent, std::string_view pseudo,
                                           PseudoMatches* pseudoMatched) const
 {
+    struct HoverScope { // makes :hover see this resolver's hovered elements
+        const std::unordered_set<const Element*>* saved;
+        explicit HoverScope(const std::unordered_set<const Element*>* h) : saved(t_hovered) { t_hovered = h; }
+        ~HoverScope() { t_hovered = saved; }
+    } hoverScope(&m_hovered);
     ComputedStyle computed;
     PropertyMap& style = computed.properties;
     if (parent) {
@@ -1177,6 +1195,110 @@ std::unique_ptr<StyledNode> StyleResolver::build(const dom::Node& node, const Co
             styled->children.push_back(std::move(after));
     }
     return styled;
+}
+
+void StyleResolver::setHovered(const std::vector<const dom::Element*>& chain)
+{
+    m_hovered = std::unordered_set<const dom::Element*>(chain.begin(), chain.end());
+}
+
+bool StyleResolver::hoverMatters(const dom::Element& element) const
+{
+    // Some compound with :hover matches the element apart from the :hover.
+    for (const CompoundSelector* compound : m_hoverCompounds) {
+        bool all = std::all_of(compound->parts.begin(), compound->parts.end(), [&](const auto& part) {
+            return (part.type == SimpleSelector::Type::PseudoClass && part.name == "hover") || matchesSimple(part, element);
+        });
+        if (all)
+            return true;
+    }
+    return false;
+}
+
+namespace {
+
+// Properties that only change how things are painted, not where.
+bool affectsLayout(std::string_view name)
+{
+    static constexpr std::string_view paintOnly[] = {
+        "color", "background-color", "background-image", "background-position", "background-repeat", "background-size",
+        "background", "text-decoration", "text-decoration-line", "text-decoration-color", "opacity", "visibility",
+        "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", "outline", "outline-color",
+        "box-shadow", "cursor", "fill", "stroke", "transition", "filter", "text-shadow", "z-index",
+    };
+    return std::find(std::begin(paintOnly), std::end(paintOnly), name) == std::end(paintOnly);
+}
+
+StyleResolver::Change compareStyles(const ComputedStyle& a, const ComputedStyle& b)
+{
+    using Change = StyleResolver::Change;
+    Change change = Change::None;
+    auto note = [&](std::string_view name) {
+        change = std::max(change, affectsLayout(name) ? Change::Layout : Change::Paint);
+    };
+    for (const auto& [name, value] : a.properties) {
+        const std::string* other = b.get(name);
+        if (!other || *other != value)
+            note(name);
+    }
+    for (const auto& [name, value] : b.properties) {
+        if (!a.get(name))
+            note(name);
+    }
+    if (a.variables != b.variables && (!a.variables || !b.variables || *a.variables != *b.variables))
+        change = std::max(change, Change::Paint); // var() results are already in the properties
+    return change;
+}
+
+bool isGeneratedBox(const StyledNode& n, std::string_view which)
+{
+    return n.node->isElement() && static_cast<const Element&>(*n.node).tagName() == which;
+}
+
+} // namespace
+
+StyleResolver::Change StyleResolver::restyle(StyledNode& node, const ComputedStyle* parent) const
+{
+    if (!node.node->isElement())
+        return Change::None;
+    const auto& element = static_cast<const Element&>(*node.node);
+    PseudoMatches pseudo;
+    ComputedStyle style = computeStyle(element, parent, {}, &pseudo);
+    if (const std::string* display = style.get("display"); display && *display == "none")
+        return Change::Structure; // the box disappears
+
+    Change change = compareStyles(node.style, style);
+    node.style = std::move(style);
+
+    // ::before / ::after appearing or disappearing changes the tree.
+    bool hadBefore = !node.children.empty() && isGeneratedBox(*node.children.front(), "::before");
+    bool hadAfter = !node.children.empty() && isGeneratedBox(*node.children.back(), "::after");
+    for (auto [which, had, wanted] : { std::tuple { "before", hadBefore, pseudo.before }, std::tuple { "after", hadAfter, pseudo.after } }) {
+        size_t keep = m_generated.size();
+        auto generated = wanted ? generate(element, node.style, which) : nullptr;
+        if (static_cast<bool>(generated) != had)
+            return Change::Structure;
+        if (generated) {
+            StyledNode& existing = std::string_view(which) == "before" ? *node.children.front() : *node.children.back();
+            const std::string* oldContent = existing.style.get("content");
+            const std::string* newContent = generated->style.get("content");
+            if ((oldContent ? *oldContent : "") != (newContent ? *newContent : ""))
+                return Change::Structure; // different generated text
+            change = std::max(change, compareStyles(existing.style, generated->style));
+            existing.style = std::move(generated->style);
+            generated.reset();
+            m_generated.resize(keep); // the throwaway element isn't needed
+        }
+    }
+
+    for (auto& child : node.children) {
+        if (child->node->isElement() && static_cast<const Element&>(*child->node).tagName().starts_with("::"))
+            continue; // generated boxes were handled above
+        change = std::max(change, restyle(*child, &node.style));
+        if (change == Change::Structure)
+            return change;
+    }
+    return change;
 }
 
 std::unique_ptr<StyledNode> StyleResolver::resolve(const dom::Document& document) const

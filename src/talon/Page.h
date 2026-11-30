@@ -87,6 +87,11 @@ public:
     // Where to scroll for "#fragment": the element with that id (or <a name>).
     std::optional<float> anchorPosition(std::string_view fragment) const;
 
+    // --- :hover --------------------------------------------------------------
+    // The pointer moved to (x, y) in page coordinates (x < 0: it left the
+    // page). Restyles what :hover rules affect; true if the page changed.
+    bool hover(float x, float y, float scrollY);
+
     // --- Forms -------------------------------------------------------------
     // Form controls keep their current value here, not in the DOM. Any
     // change repaints (the display list is rebuilt; layout stays).
@@ -129,6 +134,7 @@ private:
 
     void build(Subresources subresources, const net::LoadOptions& options);
     void repaint();
+    std::vector<const dom::Element*> m_hoverChain;
     const dom::Node* hitNode(float x, float y, float scrollY) const;
     Interaction activate(const dom::Element& control);
     void loadStylesheets(bool fetch, const net::LoadOptions& options);

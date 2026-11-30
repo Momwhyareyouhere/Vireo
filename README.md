@@ -124,10 +124,14 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
     with Origin/Referer); POST redirects (303 → GET); cookies per RFC 6265 (domain/host-
     only, path, Expires/Max-Age, Secure, HttpOnly), shared by tabs and saved to disk
 
+15. **Visual CSS** ✅ ::before/::after (content strings, attr(), quotes), border-radius
+    (rounded backgrounds, borders, images and overflow clips), box-shadow with blur and
+    spread, linear/radial/repeating gradients, translate transforms, :hover (restyles
+    only the hovered subtree, repaint or relayout as needed), position: sticky,
+    text-overflow: ellipsis, letter-spacing, word-spacing, list-style-position: inside
+
 ### Next, in order
 
-15. **Visual CSS**: ::before/::after, border-radius, box-shadow, gradients, transforms,
-    :hover styles, position: sticky, text-overflow, letter-spacing, list-style-position
 16. **Text**: web fonts (@font-face), text shaping and font fallback (HarfBuzz) for
     emoji and non-Latin scripts, text selection and copy
 17. **Browser features**: bookmarks, saved history, downloads, zoom, sharp rendering
@@ -144,7 +148,9 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
 - **Layout**: subgrid, grid-auto-flow: column/dense, table-layout: fixed, collapsed
   table borders, running CSS animations (only their end state is shown),
   parent/child margin collapsing.
-- **Paint**: animated GIFs, partial opacity on images, CSS masks.
+- **Paint**: animated GIFs, partial opacity on images, CSS masks; scale/rotate/skew
+  transforms, inset box-shadows, per-side colors on rounded borders, conic gradients,
+  sticky with bottom/left/right, :hover with sibling combinators (`:hover + x`).
 - **SVG**: text, real gradients and patterns, clip paths, masks, filters, dashes,
   miter joins.
 - **HTML parser**: table/select insertion modes (no implied `<tbody>`), the adoption

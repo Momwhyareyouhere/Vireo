@@ -306,12 +306,12 @@ bool parsePseudo(std::string_view text, size_t& pos, std::vector<SimpleSelector>
         return true;
     }
 
-    if (isOneOf(name, { "first-child", "last-child", "only-child", "root", "empty", "link", "any-link" })) {
+    if (isOneOf(name, { "first-child", "last-child", "only-child", "root", "empty", "link", "any-link", "hover" })) {
         parts.push_back({ SimpleSelector::Type::PseudoClass, name, {}, {}, {} });
         return true;
     }
     if (isOneOf(name, pseudoElements)
-        || isOneOf(name, { "hover", "active", "focus", "focus-within", "focus-visible", "visited", "target", "checked",
+        || isOneOf(name, { "active", "focus", "focus-within", "focus-visible", "visited", "target", "checked",
                            "disabled", "enabled", "required", "optional", "valid", "invalid", "placeholder-shown",
                            "default", "indeterminate", "read-only", "read-write", "first-of-type", "last-of-type",
                            "only-of-type", "defined", "fullscreen", "modal", "open", "popover-open" })) {

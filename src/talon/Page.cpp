@@ -613,6 +613,61 @@ void Page::repaint()
         m_displayList = paint::buildDisplayList(*m_layout, m_fonts, m_images.get(), m_forms.get());
 }
 
+bool Page::hover(float x, float y, float scrollY)
+{
+    if (!m_resolver || !m_styled || !m_resolver->hasHoverRules())
+        return false;
+    std::vector<const dom::Element*> chain;
+    for (const dom::Node* node = x >= 0 ? hitNode(x, y, scrollY) : nullptr; node; node = node->parent()) {
+        if (node->isElement())
+            chain.push_back(static_cast<const dom::Element*>(node));
+    }
+    if (chain == m_hoverChain)
+        return false;
+
+    // Elements that started or stopped being hovered, if some rule cares.
+    std::unordered_set<const dom::Element*> changed;
+    auto note = [&](const std::vector<const dom::Element*>& from, const std::vector<const dom::Element*>& to) {
+        for (const dom::Element* e : from) {
+            if (std::find(to.begin(), to.end(), e) == to.end() && m_resolver->hoverMatters(*e))
+                changed.insert(e);
+        }
+    };
+    note(chain, m_hoverChain);
+    note(m_hoverChain, chain);
+    m_hoverChain = chain;
+    m_resolver->setHovered(chain);
+    if (changed.empty())
+        return false;
+
+    // Restyle the outermost changed elements' subtrees in place.
+    using Change = css::StyleResolver::Change;
+    Change change = Change::None;
+    auto walk = [&](auto& self, css::StyledNode& node, const css::ComputedStyle* parent) -> void {
+        if (change == Change::Structure)
+            return;
+        if (node.node->isElement() && changed.contains(static_cast<const dom::Element*>(node.node))) {
+            change = std::max(change, m_resolver->restyle(node, parent));
+            return;
+        }
+        for (auto& child : node.children)
+            self(self, *child, &node.style);
+    };
+    walk(walk, *m_styled, nullptr);
+
+    if (change == Change::Structure) {
+        auto start = Clock::now();
+        m_styled = m_resolver->resolve(*m_document);
+        m_timings.style = millisecondsSince(start);
+        relayout();
+    } else if (change == Change::Layout) {
+        relayout();
+    } else if (change == Change::Paint) {
+        repaint();
+    }
+    return change != Change::None;
+}
+
 const dom::Element* Page::elementById(std::string_view id) const { return m_forms ? m_forms->byId(id) : nullptr; }
 const dom::Element* Page::focusedControl() const { return m_forms ? m_forms->focused : nullptr; }
 bool Page::focusedControlTakesText() const { return focusedControl() && takesText(*focusedControl()); }

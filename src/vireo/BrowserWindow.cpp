@@ -1202,6 +1202,11 @@ private:
             cursor = m_textCursor;
         }
         SDL_SetCursor(cursor);
+        if (Tab& t = tab(); t.page && !m_selectOpen) {
+            bool inside = y >= pageTop() && y < pageBottom();
+            if (t.page->hover(inside ? x : -1, y - pageTop() + t.scrollY, t.scrollY))
+                m_dirty = true;
+        }
         if (hover != m_hoverLink) {
             m_hoverLink = hover;
             m_dirty = true;

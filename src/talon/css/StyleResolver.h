@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "talon/css/Stylesheet.h"
@@ -48,6 +49,18 @@ public:
 
     std::unique_ptr<StyledNode> resolve(const dom::Document& document) const;
 
+    // --- :hover ---
+    // The element under the pointer and its ancestors.
+    void setHovered(const std::vector<const dom::Element*>& chain);
+    bool hasHoverRules() const { return !m_hoverCompounds.empty(); }
+    // Whether some :hover selector could start or stop matching `element`.
+    bool hoverMatters(const dom::Element& element) const;
+
+    // Recomputes `node` and its descendants in place (box style pointers
+    // stay valid). Says how much work the change needs.
+    enum class Change { None, Paint, Layout, Structure };
+    Change restyle(StyledNode& node, const ComputedStyle* parent) const;
+
     // `pseudo` is "", "before" or "after". When computing an element's own
     // style, `pseudoMatched` reports whether ::before / ::after rules match it.
     struct PseudoMatches {
@@ -83,6 +96,8 @@ private:
     std::unordered_map<std::string, std::vector<Entry>> m_byAttribute;
     std::vector<Entry> m_universal;
     std::unordered_map<std::string, std::vector<Declaration>> m_finalKeyframes;
+    std::vector<const CompoundSelector*> m_hoverCompounds; // every compound with :hover
+    std::unordered_set<const dom::Element*> m_hovered;
 };
 
 bool matches(const Selector& selector, const dom::Element& element);

@@ -312,6 +312,36 @@ int main()
         expectEqual("sticky at the container's end", at(270, 5), "255,0,0,255");
     }
 
+    // --- :hover ---
+    {
+        auto page = pageFrom("<style>a:hover{color:#f00} .box:hover{background:#00f} .grow{height:10px} .grow:hover{height:50px} .tip:hover::after{content:'!'}</style>"
+                             "<body style='margin:0'><div class=box style='height:20px'></div><a href=x>link</a>"
+                             "<div id=grow class=grow></div><div id=after class=tip>t</div><div style='height:100px'></div>", fonts);
+        auto colorAt = [&](int x, int y) { return colorString(render(*page).pixel(x, y)); };
+        expectEqual("not hovered", colorAt(5, 5), "255,255,255,255");
+        expect("hovering a box repaints", page->hover(5, 5, 0));
+        expectEqual("hover background", colorAt(5, 5), "0,0,255,255");
+        expect("same element: nothing to do", !page->hover(6, 6, 0));
+        expect("leaving repaints", page->hover(5, 500, 0));
+        expectEqual("hover is gone", colorAt(5, 5), "255,255,255,255");
+        float before = page->contentHeight();
+        float growY = page->elementRect(*page->elementById("grow"))->y;
+        expect("hover that changes size", page->hover(5, growY + 5, 0));
+        expectEqual("relayout after hover", page->contentHeight() - before, 40.f);
+        page->hover(-1, 0, 0);
+        expectEqual("size back", page->contentHeight(), before);
+        float tipY = page->elementRect(*page->elementById("after"))->y;
+        expect("generated content on hover", page->hover(2, tipY + 2, 0));
+        bool bang = false;
+        for (const auto& item : page->displayList().items)
+            bang = bang || (item.kind == paint::DisplayItem::Kind::Text && item.text.find('!') != std::string::npos);
+        expect("::after appears", bang);
+    }
+    {
+        auto page = pageFrom("<p>no hover rules</p>", fonts);
+        expect("pages without :hover rules skip the work", !page->hover(5, 5, 0));
+    }
+
     // --- Page: links and anchors ---
     {
         auto page = pageFrom("<body style='margin:0'><p style='margin:0'>go <a href='/next?x=1'>here</a></p>"
