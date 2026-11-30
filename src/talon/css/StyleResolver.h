@@ -47,7 +47,14 @@ public:
     void addStylesheet(Stylesheet sheet, Origin origin = Origin::Author);
 
     std::unique_ptr<StyledNode> resolve(const dom::Document& document) const;
-    ComputedStyle computeStyle(const dom::Element& element, const ComputedStyle* parent) const;
+
+    // `pseudo` is "", "before" or "after". When computing an element's own
+    // style, `pseudoMatched` reports whether ::before / ::after rules match it.
+    struct PseudoMatches {
+        bool before = false, after = false;
+    };
+    ComputedStyle computeStyle(const dom::Element& element, const ComputedStyle* parent, std::string_view pseudo = {},
+                               PseudoMatches* pseudoMatched = nullptr) const;
 
 private:
     struct Entry {
@@ -58,6 +65,11 @@ private:
     };
 
     std::unique_ptr<StyledNode> build(const dom::Node& node, const ComputedStyle* parent) const;
+    std::unique_ptr<StyledNode> generate(const dom::Element& element, const ComputedStyle& elementStyle, std::string_view pseudo) const;
+
+    // Synthetic elements for ::before/::after boxes (owned here, so the
+    // document itself is never modified).
+    mutable std::vector<std::unique_ptr<dom::Element>> m_generated;
     void index(const Rule& rule, Origin origin);
 
     std::vector<std::unique_ptr<Stylesheet>> m_sheets;

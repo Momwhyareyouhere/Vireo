@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cctype>
 #include <format>
 #include <ostream>
 
@@ -187,6 +188,34 @@ bool isInherited(std::string_view property)
         "overflow-wrap",
     };
     return std::find(std::begin(inherited), std::end(inherited), property) != std::end(inherited);
+}
+
+std::string_view trimView(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+        s.remove_suffix(1);
+    return s;
+}
+
+void appendCodePoint(std::string& out, uint32_t cp)
+{
+    if (cp < 0x80) {
+        out += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
 }
 
 std::string lowercase(std::string_view s)
@@ -855,7 +884,8 @@ void StyleResolver::index(const Rule& rule, Origin origin)
     }
 }
 
-ComputedStyle StyleResolver::computeStyle(const Element& element, const ComputedStyle* parent) const
+ComputedStyle StyleResolver::computeStyle(const Element& element, const ComputedStyle* parent, std::string_view pseudo,
+                                          PseudoMatches* pseudoMatched) const
 {
     ComputedStyle computed;
     PropertyMap& style = computed.properties;
@@ -878,6 +908,18 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
 
     auto consider = [&](const std::vector<Entry>& entries) {
         for (const Entry& entry : entries) {
+            const std::string& entryPseudo = entry.selector->pseudoElement;
+            if (entryPseudo != pseudo) {
+                // While styling the element itself, note which ::before /
+                // ::after rules apply, so we only style those that exist.
+                if (pseudo.empty() && pseudoMatched && matches(*entry.selector, element)) {
+                    if (entryPseudo == "before")
+                        pseudoMatched->before = true;
+                    else if (entryPseudo == "after")
+                        pseudoMatched->after = true;
+                }
+                continue;
+            }
             if (!matches(*entry.selector, element))
                 continue;
             for (const Declaration& d : entry.rule->declarations) {
@@ -903,12 +945,12 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
     consider(m_universal);
 
     // Presentational hints: author level, but below every real rule.
-    std::vector<Declaration> hints = presentationalHints(element);
+    std::vector<Declaration> hints = pseudo.empty() ? presentationalHints(element) : std::vector<Declaration> {};
     for (const Declaration& d : hints)
         found.push_back({ &d, 1, 0, 0 });
 
     std::vector<Declaration> inlineDeclarations;
-    if (const std::string* inlineStyle = element.getAttribute("style")) {
+    if (const std::string* inlineStyle = pseudo.empty() ? element.getAttribute("style") : nullptr) {
         inlineDeclarations = parseDeclarations(*inlineStyle);
         for (const Declaration& d : inlineDeclarations)
             found.push_back({ &d, d.important ? 4 : 2, UINT32_MAX, SIZE_MAX });
@@ -986,14 +1028,120 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
     return computed;
 }
 
+namespace {
+
+// The text of a `content` value: strings, attr(), quotes. nullopt for
+// none/normal (no box at all).
+std::optional<std::string> generatedText(std::string_view value, const Element& element)
+{
+    std::string v(value);
+    std::string trimmedLower = lowercase(v);
+    while (!trimmedLower.empty() && trimmedLower.back() == ' ')
+        trimmedLower.pop_back();
+    if (trimmedLower.empty() || trimmedLower == "none" || trimmedLower == "normal")
+        return std::nullopt;
+
+    std::string out;
+    size_t i = 0;
+    while (i < v.size()) {
+        char c = v[i];
+        if (c == '"' || c == '\'') {
+            // A string, with CSS escapes: \201C (hex code point) or \" etc.
+            ++i;
+            while (i < v.size() && v[i] != c) {
+                if (v[i] == '\\' && i + 1 < v.size()) {
+                    size_t start = ++i;
+                    while (i < v.size() && i - start < 6 && std::isxdigit(static_cast<unsigned char>(v[i])))
+                        ++i;
+                    if (i > start) {
+                        uint32_t cp = 0;
+                        std::from_chars(v.data() + start, v.data() + i, cp, 16);
+                        if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+                            cp = 0xFFFD;
+                        appendCodePoint(out, cp);
+                        if (i < v.size() && v[i] == ' ')
+                            ++i; // one space after a hex escape belongs to it
+                    } else if (v[i] != '\n') {
+                        out += v[i++];
+                    } else {
+                        ++i;
+                    }
+                } else {
+                    out += v[i++];
+                }
+            }
+            ++i;
+            continue;
+        }
+        std::string rest = lowercase(std::string_view(v).substr(i));
+        if (rest.starts_with("attr(")) {
+            size_t close = v.find(')', i);
+            std::string name(trimView(std::string_view(v).substr(i + 5, close - i - 5)));
+            if (const std::string* attribute = element.getAttribute(lowercase(name)))
+                out += *attribute;
+            i = close == std::string::npos ? v.size() : close + 1;
+        } else if (rest.starts_with("open-quote")) {
+            out += "\xE2\x80\x9C"; // “
+            i += 10;
+        } else if (rest.starts_with("close-quote")) {
+            out += "\xE2\x80\x9D"; // ”
+            i += 11;
+        } else if (rest.starts_with("counter") || rest.starts_with("url(") || rest.starts_with("image(")) {
+            // counters and images aren't supported: skip the whole function
+            size_t close = v.find(')', i);
+            i = close == std::string::npos ? v.size() : close + 1;
+        } else {
+            ++i; // separators, no-open-quote, ...
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+std::unique_ptr<StyledNode> StyleResolver::generate(const Element& element, const ComputedStyle& elementStyle, std::string_view pseudo) const
+{
+    ComputedStyle style = computeStyle(element, &elementStyle, pseudo);
+    const std::string* content = style.get("content");
+    auto text = content ? generatedText(*content, element) : std::nullopt;
+    const std::string* display = style.get("display");
+    if (!text || (display && *display == "none"))
+        return nullptr;
+
+    // A synthetic element for the box, pointing back at the real element
+    // (so a ::before inside a link is part of the link).
+    auto box = std::make_unique<Element>("::" + std::string(pseudo));
+    box->setParentWithoutAdopting(const_cast<Element*>(&element));
+    auto styled = std::make_unique<StyledNode>();
+    styled->node = box.get();
+    styled->style = std::move(style);
+    if (!text->empty()) {
+        auto* textNode = box->appendChild(std::make_unique<dom::Text>(std::move(*text)));
+        auto child = std::make_unique<StyledNode>();
+        child->node = textNode;
+        styled->children.push_back(std::move(child));
+    }
+    m_generated.push_back(std::move(box));
+    return styled;
+}
+
 std::unique_ptr<StyledNode> StyleResolver::build(const dom::Node& node, const ComputedStyle* parent) const
 {
     auto styled = std::make_unique<StyledNode>();
     styled->node = &node;
+    PseudoMatches pseudo;
     if (node.isElement()) {
-        styled->style = computeStyle(static_cast<const Element&>(node), parent);
+        styled->style = computeStyle(static_cast<const Element&>(node), parent, {}, &pseudo);
         if (const std::string* display = styled->style.get("display"); display && *display == "none")
             return nullptr;
+        // Replaced elements (images, inputs) have no ::before/::after.
+        const std::string& tag = static_cast<const Element&>(node).tagName();
+        if (tag == "img" || tag == "input" || tag == "textarea" || tag == "select" || tag == "svg" || tag == "iframe" || tag == "video")
+            pseudo = {};
+        if (pseudo.before) {
+            if (auto before = generate(static_cast<const Element&>(node), styled->style, "before"))
+                styled->children.push_back(std::move(before));
+        }
     }
 
     for (const auto& child : node.children()) {
@@ -1006,11 +1154,16 @@ std::unique_ptr<StyledNode> StyleResolver::build(const dom::Node& node, const Co
             styled->children.push_back(std::move(text));
         }
     }
+    if (pseudo.after) {
+        if (auto after = generate(static_cast<const Element&>(node), styled->style, "after"))
+            styled->children.push_back(std::move(after));
+    }
     return styled;
 }
 
 std::unique_ptr<StyledNode> StyleResolver::resolve(const dom::Document& document) const
 {
+    m_generated.clear();
     const Element* root = document.documentElement();
     return root ? build(*root, nullptr) : nullptr;
 }

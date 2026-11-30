@@ -65,6 +65,30 @@ uint32_t specificity(std::string_view selector)
     return parsed ? parsed->specificity : 0xFFFFFFFF;
 }
 
+// The ::before / ::after box generated for element #id: "<none>", or its
+// text and the given property, like "Hi|red".
+std::string generated(std::string_view html, std::string_view css, std::string_view id, std::string_view which, std::string_view property = "color")
+{
+    auto document = html::Parser(html).parse();
+    css::StyleResolver resolver;
+    resolver.addStylesheet(css::parseStylesheet(css));
+    auto tree = resolver.resolve(*document);
+    const dom::Element* element = findById(*document, id);
+    const css::StyledNode* styled = element && tree ? findStyled(*tree, element) : nullptr;
+    if (!styled || styled->children.empty())
+        return "<none>";
+    const auto& box = which == "before" ? *styled->children.front() : *styled->children.back();
+    if (!box.node->isElement() || static_cast<const dom::Element&>(*box.node).tagName() != "::" + std::string(which))
+        return "<none>";
+    std::string text;
+    for (const auto& child : box.children) {
+        if (child->node->isText())
+            text += static_cast<const dom::Text&>(*child->node).data();
+    }
+    const std::string* value = box.style.get(property);
+    return text + "|" + (value ? *value : "<unset>");
+}
+
 } // namespace
 
 int main()
@@ -248,6 +272,27 @@ int main()
     css::LengthContext noBase;
     expectEqual("percent without base", css::resolveLength("calc(50% + 1px)", noBase).has_value(), false);
     expectEqual("font-size clamp", styleOf(plain, "p{font-size: clamp(10px, 1px + 1em, 30px)}", "p", "font-size"), "17px");
+
+    // --- ::before / ::after ---
+    std::string para2 = "<p id=p class=x title='T!'>text</p>";
+    expectEqual("::before text", generated(para2, "p::before{content:'Hi ';color:red}", "p", "before"), "Hi |red");
+    expectEqual("::after text", generated(para2, "p::after{content:\"!\"}", "p", "after"), "!|black");
+    expectEqual("old :before syntax", generated(para2, "p:before{content:'>'}", "p", "before"), ">|black");
+    expectEqual("attr()", generated(para2, "p::after{content:' (' attr(title) ')'}", "p", "after"), " (T!)|black");
+    expectEqual("hex escape eats one space", generated(para2, "p::before{content:'\\2192 x'}", "p", "before"), "\xE2\x86\x92x|black");
+    expectEqual("escaped space stays", generated(para2, "p::before{content:'\\2192\\ x'}", "p", "before"), "\xE2\x86\x92 x|black");
+    expectEqual("quotes", generated(para2, "p::before{content:open-quote}", "p", "before"), "\xE2\x80\x9C|black");
+    expectEqual("empty content still makes a box",
+                generated(para2, "p::before{content:'';display:block;width:10px}", "p", "before", "width"), "|10px");
+    expectEqual("content: none makes no box", generated(para2, "p::before{content:none;color:red}", "p", "before"), "<none>");
+    expectEqual("no content: no box", generated(para2, "p::before{color:red}", "p", "before"), "<none>");
+    expectEqual("only where the selector matches", generated(para2, ".y::before{content:'a'}", "p", "before"), "<none>");
+    expectEqual("inherits from its element", generated(para2, "p{color:green} p::before{content:'a'}", "p", "before"), "a|green");
+    expectEqual("more specific rule wins",
+                generated(para2, ".x::before{content:'a';color:red} p::before{content:'b';color:blue}", "p", "before"), "a|red");
+    expectEqual("the element itself is unaffected", styleOf(para2, "p::before{content:'a';color:red}", "p", "color"), "black");
+    expect("::before must be last", !css::parseSelector("p::before span").has_value() || generated("<p id=q><span>x</span></p>", "p::before span{content:'z'}", "q", "before") == "<none>");
+    expectEqual("no ::before on images", generated("<img id=i>", "img::before{content:'x'}", "i", "before"), "<none>");
 
     return test::summary("css");
 }

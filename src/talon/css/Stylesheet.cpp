@@ -293,6 +293,12 @@ bool parsePseudo(std::string_view text, size_t& pos, std::vector<SimpleSelector>
     static constexpr std::initializer_list<std::string_view> pseudoElements {
         "before", "after", "first-line", "first-letter", "marker", "placeholder", "selection", "backdrop", "file-selector-button"
     };
+    // ::before and ::after (also the old single-colon :before) generate
+    // content; parseSelector turns them into Selector::pseudoElement.
+    if (name == "before" || name == "after") {
+        parts.push_back({ SimpleSelector::Type::PseudoClass, "::" + name, {}, {}, {} });
+        return true;
+    }
     if (isElement) {
         if (!isOneOf(name, pseudoElements) && !name.starts_with("-webkit-") && !name.starts_with("-moz-"))
             return false;
@@ -525,9 +531,32 @@ std::optional<Selector> parseSelector(std::string_view text)
     if (selector.compounds.empty() || pending != Combinator::None)
         return std::nullopt;
 
+    // Pull ::before/::after out of the selector; only the last compound may have one.
+    for (size_t i = 0; i < selector.compounds.size(); ++i) {
+        auto& parts = selector.compounds[i].parts;
+        bool misplaced = false;
+        for (auto it = parts.begin(); it != parts.end();) {
+            if (it->type == SimpleSelector::Type::PseudoClass && it->name.starts_with("::")) {
+                if (i + 1 == selector.compounds.size() && selector.pseudoElement.empty())
+                    selector.pseudoElement = it->name.substr(2);
+                else
+                    misplaced = true;
+                it = parts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (misplaced) // e.g. "p::before span": can never match
+            parts.push_back(neverMatches());
+        if (parts.empty())
+            parts.push_back({}); // "::before" alone means "*::before"
+    }
+
     uint32_t ids = 0, classes = 0, tags = 0;
     for (const auto& compound : selector.compounds)
         specificityOf(compound.parts, ids, classes, tags);
+    if (!selector.pseudoElement.empty())
+        ++tags; // a pseudo-element counts like a type selector
     selector.specificity = (std::min(ids, 1023u) << 20) | (std::min(classes, 1023u) << 10) | std::min(tags, 1023u);
     return selector;
 }

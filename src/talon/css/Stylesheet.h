@@ -30,6 +30,7 @@ struct CompoundSelector {
 struct Selector {
     std::vector<CompoundSelector> compounds; // left to right
     uint32_t specificity = 0;                // (ids << 20) | (classes << 10) | tags
+    std::string pseudoElement;               // "before" or "after" for p::before, else empty
 };
 
 struct Declaration {

@@ -223,6 +223,18 @@ int main()
         expect("doctype: standards mode", !standards->quirksMode());
     }
 
+    {
+        auto page = pageFrom("<style>a::before{content:'>> '}</style><body style='margin:0'><a href='/gen'>go</a>", fonts);
+        auto link = page->linkAt(4, 8); // on the generated ">> "
+        expectEqual("generated content is part of its link", link ? link->serialize() : "<none>", "https://test.example/gen");
+        expect("generated text is painted", [&] {
+            for (const auto& item : page->displayList().items)
+                if (item.kind == paint::DisplayItem::Kind::Text && item.text.starts_with(">>"))
+                    return true;
+            return false;
+        }());
+    }
+
     // --- Page: links and anchors ---
     {
         auto page = pageFrom("<body style='margin:0'><p style='margin:0'>go <a href='/next?x=1'>here</a></p>"

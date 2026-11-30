@@ -28,6 +28,10 @@ public:
     const std::vector<std::unique_ptr<Node>>& children() const { return m_children; }
     Node* lastChild() const { return m_children.empty() ? nullptr : m_children.back().get(); }
 
+    // For generated content (::before/::after): points at the element it
+    // belongs to without becoming one of that element's children.
+    void setParentWithoutAdopting(Node* parent) { m_parent = parent; }
+
     // Takes ownership of `child` and returns a typed pointer to it.
     template <typename T>
     T* appendChild(std::unique_ptr<T> child)
