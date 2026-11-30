@@ -22,7 +22,7 @@ Needs a C++23 compiler, CMake, OpenSSL and zlib (`pacman -S cmake openssl zlib`)
 ```sh
 cmake -B build -G Ninja
 cmake --build build
-ctest --test-dir build        # run tests
+ctest --test-dir build                        # run tests
 ./build/vireo example.com                     # load a page, print its DOM tree
 ./build/vireo --headers --time https://en.wikipedia.org/wiki/Kestrel
 ./build/vireo --source example.com            # print the page source

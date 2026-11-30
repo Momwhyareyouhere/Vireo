@@ -1,5 +1,0 @@
--xc++
--std=c++23
--Isrc
--Wall
--Wextra
