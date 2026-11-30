@@ -34,6 +34,7 @@ cmake --build build
 ctest --test-dir build                          # run tests
 ./build/vireo                                   # open the browser
 ./build/vireo example.com                       # open a page in the browser
+./build/vireo a.com b.com                       # one tab per URL
 ./build/vireo --screenshot=out.png example.com  # render to a PNG, no window
 ./build/vireo --dom example.com                 # print the DOM tree
 ./build/vireo --headers --time https://en.wikipedia.org/wiki/Kestrel
@@ -41,6 +42,31 @@ ctest --test-dir build                          # run tests
 ./build/vireo --style example.com               # print the styled tree (computed CSS)
 ./build/vireo --layout example.com              # print box positions and lines
 ./build/vireo tests/pages/hello.html            # local files work too
+```
+
+## Using Vireo
+
+| Keys | |
+|---|---|
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | new tab / close tab / reopen closed tab |
+| `Ctrl+Tab`, `Ctrl+PgDn`/`PgUp`, `Ctrl+1`…`9` | switch tabs |
+| `Ctrl+L` | address bar (URLs, files, or words to search) |
+| `Ctrl+F`, `F3` / `Shift+F3` | find in page, next / previous match |
+| `Alt+Left` / `Alt+Right`, `F5`, `Esc` | back / forward, reload, stop |
+| middle-click or `Ctrl`+click a link | open it in a background tab |
+| `Space`, arrows, `PgUp`/`PgDn`, `Home`/`End` | scroll |
+| `Ctrl+Q` | quit (open tabs come back next time) |
+
+Settings are in `~/.config/vireo/config`, created with comments on first run:
+
+```ini
+homepage = about:home
+search = https://html.duckduckgo.com/html/?q=%s
+theme = light            # or dark
+window_width = 1280
+window_height = 860
+scroll_step = 60
+restore_session = true
 ```
 
 ## Roadmap
@@ -84,10 +110,13 @@ ctest --test-dir build                          # run tests
     stroke/opacity, fill-rule, currentColor, CSS styling; inline and as image files,
     re-rendered sharply at their displayed size
 
+13. **Browser UI** ✅ tabs (background loading per tab, middle-click to open links in
+    new tabs, reopen closed tabs), find in page with highlighted matches, config file
+    (home page, search engine, theme, window size, scroll speed), session restore,
+    light and dark themes
+
 ### Next, in order
 
-13. **Browser UI**: tabs, find in page (Ctrl+F), config file (home page, search
-    engine, theme, window size), session restore, light and dark themes
 14. **Forms & cookies**: typing into inputs and textareas, checkboxes, radio buttons,
     select menus, submitting forms (GET and POST); cookies, so sites can keep you
     logged in and remember settings

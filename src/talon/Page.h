@@ -69,6 +69,15 @@ public:
     // is scrolled, for position: fixed boxes, which don't move.
     std::optional<net::URL> linkAt(float x, float y, float scrollY = 0) const;
 
+    // Every place `query` appears in the page's text (case-insensitive), in
+    // reading order. Rectangles are in page coordinates, except for matches in
+    // position: fixed boxes, which are in viewport coordinates.
+    struct TextMatch {
+        layout::Rect rect;
+        bool fixed = false;
+    };
+    std::vector<TextMatch> findText(std::string_view query) const;
+
     // Where to scroll for "#fragment": the element with that id (or <a name>).
     std::optional<float> anchorPosition(std::string_view fragment) const;
 

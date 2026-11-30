@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "talon/net/URL.h"
 
@@ -13,7 +14,8 @@ namespace vireo {
 //   "./page.html"      -> file:///full/path/page.html (if the file exists)
 //   "example.com"      -> https://example.com/
 //   "how do kestrels"  -> a web search (DuckDuckGo's no-JavaScript HTML version)
-inline std::optional<talon::net::URL> urlFromUserInput(const std::string& rawInput)
+inline std::optional<talon::net::URL> urlFromUserInput(const std::string& rawInput,
+                                                        std::string_view searchUrl = "https://html.duckduckgo.com/html/?q=%s")
 {
     std::string input = rawInput;
     while (!input.empty() && input.back() == ' ')
@@ -50,7 +52,12 @@ inline std::optional<talon::net::URL> urlFromUserInput(const std::string& rawInp
             query += kHex[c & 0xF];
         }
     }
-    return talon::net::URL::parse("https://html.duckduckgo.com/html/?q=" + query);
+    std::string url(searchUrl);
+    if (size_t slot = url.find("%s"); slot != std::string::npos)
+        url.replace(slot, 2, query);
+    else
+        url += query;
+    return talon::net::URL::parse(url);
 }
 
 } // namespace vireo

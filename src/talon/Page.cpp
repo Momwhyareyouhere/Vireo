@@ -1,6 +1,8 @@
 #include "talon/Page.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <thread>
 #include <unordered_map>
@@ -480,6 +482,37 @@ void Page::setViewport(const layout::Viewport& viewport)
         return;
     m_viewport = viewport;
     relayout();
+}
+
+std::vector<Page::TextMatch> Page::findText(std::string_view query) const
+{
+    std::vector<TextMatch> matches;
+    if (query.empty())
+        return matches;
+    auto lower = [](std::string_view s) {
+        std::string out(s);
+        for (char& c : out)
+            c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        return out;
+    };
+    std::string needle = lower(query);
+    for (const auto& item : m_displayList.items) {
+        if (item.kind != paint::DisplayItem::Kind::Text || !item.font)
+            continue;
+        std::string haystack = lower(item.text);
+        for (size_t pos = haystack.find(needle); pos != std::string::npos; pos = haystack.find(needle, pos + needle.size())) {
+            float x = item.x + item.font->measure(std::string_view(item.text).substr(0, pos));
+            float width = item.font->measure(std::string_view(item.text).substr(pos, needle.size()));
+            float top = item.baseline - item.font->ascent();
+            matches.push_back({ { x, top, width, item.font->ascent() + item.font->descent() }, item.fixed });
+        }
+    }
+    std::stable_sort(matches.begin(), matches.end(), [](const TextMatch& a, const TextMatch& b) {
+        if (std::abs(a.rect.y - b.rect.y) > 2)
+            return a.rect.y < b.rect.y;
+        return a.rect.x < b.rect.x;
+    });
+    return matches;
 }
 
 std::optional<net::URL> Page::linkAt(float x, float y, float scrollY) const

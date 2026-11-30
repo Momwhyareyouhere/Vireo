@@ -19,10 +19,11 @@ constexpr const char* kVersion = "0.1.0";
 
 void printUsage(std::ostream& out)
 {
-    out << "Usage: vireo [options] [url | file | -]\n"
+    out << "Usage: vireo [options] [url | file | -]...\n"
            "\n"
-           "Opens a browser window, or with an output option, prints what the Talon\n"
-           "engine made of the page. '-' reads HTML from standard input.\n"
+           "Opens a browser window (one tab per URL), or with an output option, prints\n"
+           "what the Talon engine made of the page. '-' reads HTML from standard input.\n"
+           "Settings: ~/.config/vireo/config\n"
            "\n"
            "Output options:\n"
            "  --screenshot=FILE  render the page to a PNG file (no window)\n"
@@ -52,6 +53,7 @@ int main(int argc, char** argv)
     float width = 1280, height = 800, scroll = 0;
     bool fullPage = false, showHeaders = false, showTime = false;
     std::string target;
+    std::vector<std::string> targets;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -91,6 +93,7 @@ int main(int argc, char** argv)
                 return 2;
             } else {
                 target = arg;
+                targets.push_back(arg);
             }
         } catch (const std::exception&) {
             std::cerr << "vireo: invalid value in '" << arg << "'\n";
@@ -99,7 +102,7 @@ int main(int argc, char** argv)
     }
 
     if (output == Output::Window)
-        return vireo::runBrowser(target);
+        return vireo::runBrowser(targets);
 
     if (target.empty()) {
         printUsage(std::cerr);

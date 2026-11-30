@@ -1,17 +1,19 @@
 #include "BrowserWindow.h"
 
 #include <algorithm>
-#include <cmath>
-#include <iostream>
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include <SDL3/SDL.h>
 
+#include "Config.h"
 #include "UrlInput.h"
 #include "talon/Page.h"
 #include "talon/gfx/Canvas.h"
@@ -22,27 +24,42 @@ namespace {
 
 using talon::gfx::Color;
 
+constexpr int kTabStripHeight = 34;
 constexpr int kToolbarHeight = 44;
-constexpr float kScrollStep = 60;
+constexpr int kChromeHeight = kTabStripHeight + kToolbarHeight;
+constexpr int kFindBarHeight = 38;
+constexpr int kFieldHeight = 30;
+constexpr float kMaxTabWidth = 220;
 
-constexpr Color kToolbarColor { 246, 246, 247, 255 };
-constexpr Color kToolbarBorder { 214, 214, 218, 255 };
-constexpr Color kIconColor { 60, 60, 67, 255 };
-constexpr Color kIconDisabled { 190, 190, 196, 255 };
-constexpr Color kFieldColor { 255, 255, 255, 255 };
-constexpr Color kFieldBorder { 200, 200, 206, 255 };
-constexpr Color kFocusColor { 52, 120, 246, 255 };
-constexpr Color kSelectionColor { 180, 213, 254, 255 };
-constexpr Color kTextColor { 28, 28, 30, 255 };
-constexpr Color kMutedText { 120, 120, 128, 255 };
+struct Theme {
+    Color tabStrip, tab, toolbar, border, icon, iconDisabled;
+    Color field, fieldBorder, focus, selection, text, mutedText;
+    Color findMatch, findCurrent;
+};
+
+Theme lightTheme()
+{
+    return { { 222, 222, 226, 255 }, { 236, 236, 239, 255 }, { 246, 246, 247, 255 }, { 210, 210, 216, 255 },
+             { 60, 60, 67, 255 }, { 190, 190, 196, 255 }, { 255, 255, 255, 255 }, { 200, 200, 206, 255 },
+             { 52, 120, 246, 255 }, { 180, 213, 254, 255 }, { 28, 28, 30, 255 }, { 120, 120, 128, 255 },
+             { 255, 230, 0, 110 }, { 255, 150, 0, 170 } };
+}
+
+Theme darkTheme()
+{
+    return { { 24, 25, 28, 255 }, { 36, 37, 41, 255 }, { 43, 44, 49, 255 }, { 20, 20, 23, 255 },
+             { 220, 220, 226, 255 }, { 105, 105, 112, 255 }, { 30, 31, 35, 255 }, { 70, 71, 78, 255 },
+             { 96, 156, 255, 255 }, { 50, 85, 140, 255 }, { 236, 236, 240, 255 }, { 150, 150, 158, 255 },
+             { 255, 230, 0, 110 }, { 255, 150, 0, 170 } };
+}
 
 const char* kStartPage = R"HTML(<!doctype html>
 <title>Vireo</title>
 <style>
-  body { font-family: sans-serif; color: #1c1c1e; max-width: 640px; margin: 80px auto; padding: 0 24px }
+  body { font-family: sans-serif; color: #1c1c1e; max-width: 640px; margin: 64px auto; padding: 0 24px }
   h1 { font-size: 44px; margin: 0 0 4px; color: #2f6f4f }
   p.tag { color: #6b6b70; margin-top: 0; font-size: 18px }
-  h2 { font-size: 16px; margin-top: 36px; color: #3a3a3c }
+  h2 { font-size: 16px; margin-top: 32px; color: #3a3a3c }
   li { margin: 6px 0 }
   code { background: #f0f0f2; padding: 1px 5px }
 </style>
@@ -50,19 +67,20 @@ const char* kStartPage = R"HTML(<!doctype html>
 <p class=tag>A lightweight, fast, hackable browser &middot; Talon engine</p>
 <h2>Try</h2>
 <ul>
-  <li><a href="https://example.com/">example.com</a></li>
   <li><a href="https://en.wikipedia.org/wiki/Kestrel">Wikipedia: Kestrel</a></li>
+  <li><a href="https://news.ycombinator.com/">Hacker News</a></li>
+  <li><a href="https://www.rust-lang.org/">rust-lang.org</a></li>
   <li><a href="https://info.cern.ch/hypertext/WWW/TheProject.html">The first website (1991)</a></li>
-  <li><a href="https://lite.cnn.com/">CNN Lite</a></li>
 </ul>
 <h2>Keys</h2>
 <ul>
-  <li><code>Ctrl+L</code> address bar &middot; <code>Enter</code> go &middot; <code>Esc</code> cancel</li>
-  <li><code>Alt+Left</code> / <code>Alt+Right</code> back / forward &middot; <code>F5</code> reload</li>
-  <li><code>Space</code>, arrows, <code>PgUp</code>/<code>PgDn</code>, <code>Home</code>/<code>End</code> scroll</li>
-  <li><code>Ctrl+Q</code> quit</li>
+  <li><code>Ctrl+T</code> new tab &middot; <code>Ctrl+W</code> close &middot; <code>Ctrl+Shift+T</code> reopen &middot; <code>Ctrl+Tab</code>, <code>Ctrl+1</code>&hellip;<code>9</code> switch</li>
+  <li><code>Ctrl+L</code> address bar &middot; <code>Ctrl+F</code> find &middot; <code>F3</code> next match</li>
+  <li><code>Alt+Left</code> / <code>Alt+Right</code> back / forward &middot; <code>F5</code> reload &middot; <code>Esc</code> stop</li>
+  <li>Middle-click or <code>Ctrl</code>+click a link: open it in a new tab</li>
+  <li><code>Space</code>, arrows, <code>PgUp</code>/<code>PgDn</code>, <code>Home</code>/<code>End</code> scroll &middot; <code>Ctrl+Q</code> quit</li>
 </ul>
-<p>Type words instead of a URL to search the web.</p>
+<p>Type words instead of a URL to search the web. Settings live in <code>~/.config/vireo/config</code>.</p>
 )HTML";
 
 std::string escapeHtml(std::string_view text)
@@ -89,35 +107,125 @@ talon::net::Response htmlResponse(const std::string& html, const talon::net::URL
     return response;
 }
 
-size_t previousCharacter(const std::string& s, size_t pos)
-{
-    if (pos == 0)
-        return 0;
-    --pos;
-    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80)
-        --pos;
-    return pos;
-}
+// A single-line text field with a caret (UTF-8 aware).
+struct TextField {
+    std::string text;
+    size_t caret = 0;
+    bool selectAll = false;
 
-size_t nextCharacter(const std::string& s, size_t pos)
-{
-    if (pos >= s.size())
-        return s.size();
-    ++pos;
-    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80)
+    void set(std::string value)
+    {
+        text = std::move(value);
+        caret = text.size();
+        selectAll = true;
+    }
+    void insert(std::string_view s)
+    {
+        if (selectAll) {
+            text.clear();
+            caret = 0;
+            selectAll = false;
+        }
+        std::string clean;
+        for (char c : s) {
+            if (c != '\n' && c != '\r')
+                clean += c;
+        }
+        text.insert(caret, clean);
+        caret += clean.size();
+    }
+    size_t previous(size_t pos) const
+    {
+        if (pos == 0)
+            return 0;
+        --pos;
+        while (pos > 0 && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80)
+            --pos;
+        return pos;
+    }
+    size_t next(size_t pos) const
+    {
+        if (pos >= text.size())
+            return text.size();
         ++pos;
-    return pos;
-}
+        while (pos < text.size() && (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80)
+            ++pos;
+        return pos;
+    }
+    // Handles an editing key; returns true if the text changed.
+    bool key(SDL_Keycode key, bool ctrl)
+    {
+        switch (key) {
+        case SDLK_BACKSPACE:
+            if (selectAll) {
+                insert("");
+                return true;
+            }
+            if (caret > 0) {
+                size_t start = previous(caret);
+                text.erase(start, caret - start);
+                caret = start;
+                return true;
+            }
+            return false;
+        case SDLK_DELETE:
+            if (selectAll) {
+                insert("");
+                return true;
+            }
+            if (caret < text.size()) {
+                text.erase(caret, next(caret) - caret);
+                return true;
+            }
+            return false;
+        case SDLK_LEFT:
+            caret = selectAll ? 0 : previous(caret);
+            selectAll = false;
+            return false;
+        case SDLK_RIGHT:
+            caret = selectAll ? text.size() : next(caret);
+            selectAll = false;
+            return false;
+        case SDLK_HOME:
+            caret = 0;
+            selectAll = false;
+            return false;
+        case SDLK_END:
+            caret = text.size();
+            selectAll = false;
+            return false;
+        case SDLK_A:
+            if (ctrl)
+                selectAll = true;
+            return false;
+        case SDLK_C:
+            if (ctrl)
+                SDL_SetClipboardText(text.c_str());
+            return false;
+        case SDLK_V:
+            if (ctrl) {
+                if (char* clip = SDL_GetClipboardText()) {
+                    insert(clip);
+                    SDL_free(clip);
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+};
 
 // A page load running on a background thread. The worker fills in results
-// under `mutex` and wakes the window with an SDL event; the window takes
-// ownership of the page, so the two threads never touch the same page.
+// under `mutex` and wakes the window with an SDL event carrying the job; the
+// window takes ownership of the page, so threads never share a page.
 struct LoadJob {
     talon::net::URL url;
     int historyTarget = -1; // -1: push a new history entry
     std::mutex mutex;
     bool pageReady = false, committed = false;
-    std::unique_ptr<talon::layout::FontProvider> fonts; // owned by the page's thread until handed over
+    std::unique_ptr<talon::layout::FontProvider> fonts;
     std::unique_ptr<talon::Page> page;
     std::string error;
     size_t pendingImages = 0;
@@ -128,16 +236,17 @@ struct LoadJob {
 
 void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType, std::stop_token stop)
 {
-    auto notify = [eventType] {
+    auto notify = [&] {
         SDL_Event event {};
         event.type = eventType;
+        event.user.data1 = &job;
         SDL_PushEvent(&event);
     };
     talon::net::LoadOptions options;
     options.stop = stop;
 
-    // FreeType isn't thread-safe, so every load gets its own fonts; the
-    // page keeps using them on the window's thread afterwards.
+    // FreeType isn't thread-safe, so every load gets its own fonts; the page
+    // keeps using them on the window's thread afterwards.
     auto fonts = talon::layout::createSystemFontProvider();
     auto page = talon::Page::load(job.url, *fonts, viewport, options, talon::Page::Subresources::Stylesheets);
     if (stop.stop_requested()) {
@@ -170,23 +279,44 @@ void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType
     notify();
 }
 
-struct Button {
-    float x, y, size;
-    bool contains(float px, float py) const { return px >= x && px < x + size && py >= y && py < y + size; }
+struct Tab {
+    // The page's fonts are declared first so they outlive the page.
+    std::unique_ptr<talon::layout::FontProvider> pageFonts;
+    std::unique_ptr<talon::Page> page;
+    std::vector<talon::net::URL> history;
+    int historyIndex = -1;
+    float scrollY = 0;
+    std::shared_ptr<LoadJob> job;
+    std::jthread jobThread;
+    std::string status;
+
+    bool loading() const { return job != nullptr; }
+};
+
+struct Rect {
+    float x = 0, y = 0, w = 0, h = 0;
+    bool contains(float px, float py) const { return px >= x && px < x + w && py >= y && py < y + h; }
 };
 
 class BrowserWindow {
 public:
+    explicit BrowserWindow(Config config)
+        : m_config(std::move(config))
+        , m_theme(m_config.theme == "dark" ? darkTheme() : lightTheme())
+    {
+    }
+
     ~BrowserWindow()
     {
         // Stop and join every load before SDL goes away.
-        if (m_job)
-            m_jobThread.request_stop();
+        for (auto& tab : m_tabs) {
+            if (tab->job)
+                tab->jobThread.request_stop();
+        }
         for (auto& retired : m_retired)
             retired.thread.request_stop();
-        m_jobThread = {};
+        m_tabs.clear();
         m_retired.clear();
-
         for (SDL_Cursor* cursor : { m_arrowCursor, m_handCursor, m_textCursor }) {
             if (cursor)
                 SDL_DestroyCursor(cursor);
@@ -206,7 +336,7 @@ public:
             std::cerr << "vireo: cannot start SDL: " << SDL_GetError() << "\n";
             return false;
         }
-        m_window = SDL_CreateWindow("Vireo", 1280, 860, SDL_WINDOW_RESIZABLE);
+        m_window = SDL_CreateWindow("Vireo", m_config.windowWidth, m_config.windowHeight, SDL_WINDOW_RESIZABLE);
         if (!m_window) {
             std::cerr << "vireo: cannot open a window: " << SDL_GetError() << "\n";
             return false;
@@ -229,12 +359,26 @@ public:
         return true;
     }
 
-    void openInitial(const std::string& input)
+    void openInitial(const std::vector<std::string>& inputs)
     {
-        if (input.empty())
-            showStartPage();
-        else
-            navigate(input);
+        std::vector<std::string> targets = inputs;
+        bool fromSession = false;
+        if (targets.empty() && m_config.restoreSession && !std::getenv("VIREO_SNAPSHOT")) {
+            targets = loadSession();
+            fromSession = true;
+        }
+        if (targets.empty())
+            targets.push_back(m_config.homepage);
+        for (const std::string& target : targets) {
+            Tab& t = newTab();
+            auto url = fromSession ? talon::net::URL::parse(target) : std::nullopt;
+            if (url)
+                load(t, *url, -1);
+            else
+                navigate(t, target);
+        }
+        m_active = 0;
+        tabChanged();
     }
 
     int run()
@@ -242,31 +386,118 @@ public:
         render();
         bool running = true;
         while (running) {
-            // Sleep until something happens; while loading, wake ~30 times a
-            // second to animate the progress bar.
+            // Sleep until something happens; while a tab loads, wake ~30
+            // times a second to animate the progress indicators.
             SDL_Event event;
-            bool got = m_job ? SDL_WaitEventTimeout(&event, 33) : SDL_WaitEvent(&event);
-            if (!got && !m_job)
+            bool anyLoading = std::any_of(m_tabs.begin(), m_tabs.end(), [](const auto& t) { return t->loading(); });
+            bool got = anyLoading ? SDL_WaitEventTimeout(&event, 33) : SDL_WaitEvent(&event);
+            if (!got && !anyLoading)
                 break;
             if (got) {
                 do {
                     running = handle(event) && running;
                 } while (running && SDL_PollEvent(&event));
             }
-            if (m_job)
+            if (anyLoading)
                 m_dirty = true;
             if (running && m_dirty)
                 render();
+            if (running && snapshotReady())
+                running = false;
         }
+        if (m_config.restoreSession && !std::getenv("VIREO_SNAPSHOT"))
+            saveSession(sessionUrls());
         return 0;
     }
 
 private:
+    // --- Tabs ---------------------------------------------------------------
+
+    Tab& tab() { return *m_tabs[m_active]; }
+    const Tab& tab() const { return *m_tabs[m_active]; }
+
+    Tab& newTab()
+    {
+        m_tabs.push_back(std::make_unique<Tab>());
+        return *m_tabs.back();
+    }
+
+    void openTab(const std::string& input, bool activate)
+    {
+        Tab& t = newTab();
+        size_t index = m_tabs.size() - 1;
+        navigate(t, input);
+        if (activate) {
+            m_active = index;
+            tabChanged();
+        }
+        m_dirty = true;
+    }
+
+    void openUrlInTab(const talon::net::URL& url, bool activate)
+    {
+        Tab& t = newTab();
+        load(t, url, -1);
+        if (activate) {
+            m_active = m_tabs.size() - 1;
+            tabChanged();
+        }
+        m_dirty = true;
+    }
+
+    // Returns false when the last tab was closed (time to quit).
+    bool closeTab(size_t index)
+    {
+        Tab& t = *m_tabs[index];
+        if (t.page)
+            m_closedTabs.push_back(t.page->url().serialize());
+        retireJob(t);
+        m_tabs.erase(m_tabs.begin() + static_cast<ptrdiff_t>(index));
+        if (m_tabs.empty())
+            return false;
+        if (m_active > index || m_active >= m_tabs.size())
+            m_active = m_active > 0 ? m_active - 1 : 0;
+        tabChanged();
+        return true;
+    }
+
+    void selectTab(size_t index)
+    {
+        if (index >= m_tabs.size() || index == m_active)
+            return;
+        m_active = index;
+        tabChanged();
+    }
+
+    void tabChanged()
+    {
+        setFocus(Focus::Page);
+        if (tab().page)
+            tab().page->setViewport(viewport());
+        m_findDirty = true;
+        m_hoverLink.clear();
+        updateTitle();
+        m_dirty = true;
+    }
+
+    std::vector<std::string> sessionUrls() const
+    {
+        std::vector<std::string> urls;
+        for (const auto& t : m_tabs) {
+            if (t->page)
+                urls.push_back(t->page->url().serialize());
+            else if (t->job)
+                urls.push_back(t->job->url.serialize());
+        }
+        return urls;
+    }
+
     // --- Navigation ---------------------------------------------------------
 
     talon::layout::Viewport viewport() const
     {
-        return { static_cast<float>(m_canvas.width()), static_cast<float>(std::max(1, m_canvas.height() - kToolbarHeight)) };
+        int pageHeight = m_canvas.height() - kChromeHeight - (m_findOpen ? kFindBarHeight : 0);
+        return { static_cast<float>(m_canvas.width()), static_cast<float>(std::max(1, pageHeight)) };
     }
 
     std::unique_ptr<talon::Page> startPage(const talon::net::URL& url)
@@ -283,57 +514,56 @@ private:
         return talon::Page::fromResponse(htmlResponse(html, url), *m_fonts, viewport(), talon::Page::Subresources::None);
     }
 
-    void showStartPage()
+    void navigate(Tab& t, const std::string& input)
     {
-        commitPage(startPage(*talon::net::URL::parse("about:home")), nullptr, -1);
-    }
-
-    void navigate(const std::string& input)
-    {
-        auto url = urlFromUserInput(input);
+        auto url = urlFromUserInput(input, m_config.searchUrl);
         if (!url) {
-            m_status = "Not a valid address: " + input;
+            t.status = "Not a valid address: " + input;
             m_dirty = true;
             return;
         }
-        load(*url, -1);
+        load(t, *url, -1);
     }
 
-    // Starts loading `url` in the background. The current page stays
+    // Starts loading `url` in the background; the tab's current page stays
     // interactive until the new one is ready.
-    void load(const talon::net::URL& url, int historyTarget)
+    void load(Tab& t, const talon::net::URL& url, int historyTarget)
     {
-        stopEditing();
-        cancelLoad();
+        retireJob(t);
         if (url.serialize() == "about:home") {
-            commitPage(startPage(url), nullptr, historyTarget);
+            commitPage(t, startPage(url), nullptr, historyTarget);
             return;
         }
-
         auto job = std::make_shared<LoadJob>();
         job->url = url;
         job->historyTarget = historyTarget;
         talon::layout::Viewport size = viewport();
         Uint32 eventType = m_loadEvent;
-        m_jobThread = std::jthread([job, size, eventType](std::stop_token stop) { runLoadJob(*job, size, eventType, stop); });
-        m_job = std::move(job);
-        m_status = "Loading " + url.serialize() + " ...";
-        SDL_SetWindowTitle(m_window, "Loading... - Vireo");
+        t.jobThread = std::jthread([job, size, eventType](std::stop_token stop) { runLoadJob(*job, size, eventType, stop); });
+        t.job = std::move(job);
+        t.status = "Loading " + url.serialize() + " ...";
+        if (!m_tabs.empty() && &t == &tab())
+            updateTitle();
         m_dirty = true;
     }
 
-    void cancelLoad()
+    // Cancels a tab's load without waiting: the thread notices within ~100 ms
+    // and is joined once it has finished.
+    void retireJob(Tab& t)
     {
-        if (!m_job)
+        if (!t.job)
             return;
-        m_jobThread.request_stop();
-        // Don't wait for the thread here: it notices the stop within ~100 ms
-        // and is joined later, once it has finished.
-        m_retired.push_back({ std::move(m_job), std::move(m_jobThread) });
-        m_job.reset();
-        m_status.clear();
-        updateTitle();
+        t.jobThread.request_stop();
+        m_retired.push_back({ std::move(t.job), std::move(t.jobThread) });
+        t.job.reset();
+        t.status.clear();
         m_dirty = true;
+    }
+
+    void stopLoading(Tab& t)
+    {
+        retireJob(t);
+        updateTitle();
     }
 
     void reapRetired()
@@ -341,12 +571,22 @@ private:
         std::erase_if(m_retired, [](const RetiredLoad& r) { return r.job->finished.load(); });
     }
 
-    // Called on the window's thread when a load job reports progress.
-    void onLoadEvent()
+    Tab* tabForJob(const void* job)
+    {
+        for (auto& t : m_tabs) {
+            if (t->job.get() == job)
+                return t.get();
+        }
+        return nullptr;
+    }
+
+    void onLoadEvent(const void* jobPointer)
     {
         reapRetired();
-        if (!m_job)
-            return;
+        Tab* t = tabForJob(jobPointer);
+        if (!t)
+            return; // a cancelled load
+        LoadJob& job = *t->job;
 
         bool commitNow = false, haveImages = false;
         std::unique_ptr<talon::Page> page;
@@ -354,177 +594,256 @@ private:
         std::string error;
         talon::Page::ImageMap images;
         {
-            std::lock_guard lock(m_job->mutex);
-            if (m_job->pageReady && !m_job->committed) {
+            std::lock_guard lock(job.mutex);
+            if (job.pageReady && !job.committed) {
                 commitNow = true;
-                m_job->committed = true;
-                page = std::move(m_job->page);
-                fonts = std::move(m_job->fonts);
-                error = m_job->error;
+                job.committed = true;
+                page = std::move(job.page);
+                fonts = std::move(job.fonts);
+                error = job.error;
             }
-            if (m_job->imagesReady && !m_job->imagesTaken) {
+            if (job.imagesReady && !job.imagesTaken) {
                 haveImages = true;
-                m_job->imagesTaken = true;
-                images = std::move(m_job->images);
+                job.imagesTaken = true;
+                images = std::move(job.images);
             }
         }
-
         if (commitNow) {
             if (page)
-                commitPage(std::move(page), std::move(fonts), m_job->historyTarget);
+                commitPage(*t, std::move(page), std::move(fonts), job.historyTarget);
             else
-                commitPage(errorPage(m_job->url, error), nullptr, m_job->historyTarget);
-            m_status = m_job->pendingImages ? "Loading " + std::to_string(m_job->pendingImages) + " images ..." : "";
+                commitPage(*t, errorPage(job.url, error), nullptr, job.historyTarget);
+            t->status = job.pendingImages ? "Loading " + std::to_string(job.pendingImages) + " images ..." : "";
         }
-        if (haveImages && m_page && !images.empty()) {
-            m_page->addImages(std::move(images));
-            scrollTo(m_scrollY); // the page may have changed height
+        if (haveImages && t->page && !images.empty()) {
+            t->page->addImages(std::move(images));
+            if (t == &tab()) {
+                m_findDirty = true;
+                scrollTo(t->scrollY); // the page may have changed height
+            }
         }
-        if (m_job->finished) {
-            m_jobThread = {}; // joins: the thread has already finished its work
-            m_job.reset();
-            m_status.clear();
+        if (job.finished) {
+            t->jobThread = {}; // joins: the thread has already finished its work
+            t->job.reset();
+            t->status.clear();
         }
-        m_dirty = true;
-    }
-
-    void commitPage(std::unique_ptr<talon::Page> page, std::unique_ptr<talon::layout::FontProvider> fonts, int historyTarget)
-    {
-        // Order matters: the old page uses the old fonts, so it goes first.
-        m_page = std::move(page);
-        m_pageFonts = std::move(fonts);
-        m_page->setViewport(viewport());
-        if (historyTarget < 0) {
-            pushHistory(m_page->url());
-        } else {
-            m_historyIndex = historyTarget;
-            m_history[static_cast<size_t>(historyTarget)] = m_page->url();
-        }
-        pageChanged();
-    }
-
-    void pushHistory(const talon::net::URL& url)
-    {
-        m_history.resize(static_cast<size_t>(m_historyIndex + 1));
-        m_history.push_back(url);
-        m_historyIndex = static_cast<int>(m_history.size()) - 1;
-    }
-
-    void goBack()
-    {
-        if (m_historyIndex > 0)
-            load(m_history[static_cast<size_t>(m_historyIndex - 1)], m_historyIndex - 1);
-    }
-
-    void goForward()
-    {
-        if (m_historyIndex + 1 < static_cast<int>(m_history.size()))
-            load(m_history[static_cast<size_t>(m_historyIndex + 1)], m_historyIndex + 1);
-    }
-
-    void reload()
-    {
-        if (m_page)
-            load(m_page->url(), m_historyIndex);
-    }
-
-    void updateTitle()
-    {
-        std::string title = m_page && !m_page->title().empty() ? m_page->title() + " - Vireo" : "Vireo";
-        SDL_SetWindowTitle(m_window, title.c_str());
-    }
-
-    void pageChanged()
-    {
-        m_scrollY = 0;
-        if (m_page && m_page->url().fragment())
-            scrollToFragment(*m_page->url().fragment());
         updateTitle();
         m_dirty = true;
     }
 
-    void scrollToFragment(const std::string& fragment)
+    void commitPage(Tab& t, std::unique_ptr<talon::Page> page, std::unique_ptr<talon::layout::FontProvider> fonts, int historyTarget)
     {
-        if (auto y = m_page->anchorPosition(talon::net::percentDecode(fragment)))
-            scrollTo(*y);
+        // The old page uses the old fonts, so it goes first.
+        t.page = std::move(page);
+        t.pageFonts = std::move(fonts);
+        t.page->setViewport(viewport());
+        if (historyTarget < 0) {
+            t.history.resize(static_cast<size_t>(t.historyIndex + 1));
+            t.history.push_back(t.page->url());
+            t.historyIndex = static_cast<int>(t.history.size()) - 1;
+        } else {
+            t.historyIndex = historyTarget;
+            t.history[static_cast<size_t>(historyTarget)] = t.page->url();
+        }
+        t.scrollY = 0;
+        if (t.page->url().fragment())
+            scrollToFragment(t, *t.page->url().fragment());
+        if (!m_tabs.empty() && &t == &tab()) {
+            m_findDirty = true;
+            updateTitle();
+        }
+        m_dirty = true;
     }
 
-    void followLink(const talon::net::URL& url)
+    void goBack(Tab& t)
     {
-        // Same page, different #fragment: just scroll.
-        if (m_page && url.serialize(false) == m_page->url().serialize(false) && url.fragment()) {
-            pushHistory(url);
-            scrollToFragment(*url.fragment());
+        if (t.historyIndex > 0)
+            load(t, t.history[static_cast<size_t>(t.historyIndex - 1)], t.historyIndex - 1);
+    }
+
+    void goForward(Tab& t)
+    {
+        if (t.historyIndex + 1 < static_cast<int>(t.history.size()))
+            load(t, t.history[static_cast<size_t>(t.historyIndex + 1)], t.historyIndex + 1);
+    }
+
+    void reload(Tab& t)
+    {
+        if (t.page)
+            load(t, t.page->url(), t.historyIndex);
+    }
+
+    void followLink(const talon::net::URL& url, bool inNewTab)
+    {
+        if (inNewTab) {
+            openUrlInTab(url, false);
             return;
         }
-        load(url, -1);
+        Tab& t = tab();
+        // Same page, different #fragment: just scroll.
+        if (t.page && url.serialize(false) == t.page->url().serialize(false) && url.fragment()) {
+            t.history.resize(static_cast<size_t>(t.historyIndex + 1));
+            t.history.push_back(url);
+            t.historyIndex = static_cast<int>(t.history.size()) - 1;
+            scrollToFragment(t, *url.fragment());
+            return;
+        }
+        load(t, url, -1);
     }
 
-    // --- Scrolling ----------------------------------------------------------
-
-    float maxScroll() const
+    void scrollToFragment(Tab& t, const std::string& fragment)
     {
-        if (!m_page)
-            return 0;
-        return std::max(0.f, m_page->contentHeight() - viewport().height);
-    }
-
-    void scrollTo(float y)
-    {
-        float clamped = std::clamp(y, 0.f, maxScroll());
-        if (clamped != m_scrollY) {
-            m_scrollY = clamped;
+        if (auto y = t.page->anchorPosition(talon::net::percentDecode(fragment))) {
+            t.scrollY = std::clamp(*y, 0.f, maxScroll(t));
             m_dirty = true;
         }
     }
 
-    void scrollBy(float dy) { scrollTo(m_scrollY + dy); }
-
-    // --- Address bar --------------------------------------------------------
-
-    void startEditing()
+    std::string tabTitle(const Tab& t) const
     {
-        m_editing = true;
-        m_addressText = displayUrl();
-        m_caret = m_addressText.size();
-        m_selectAll = true;
-        SDL_StartTextInput(m_window);
+        if (t.page && !t.page->title().empty())
+            return t.page->title();
+        if (t.page) {
+            std::string url = t.page->url().serialize();
+            if (url == "about:home")
+                return "New Tab";
+            return t.page->url().host().empty() ? url : t.page->url().host();
+        }
+        return t.job ? "Loading..." : "New Tab";
+    }
+
+    void updateTitle()
+    {
+        std::string title = tabTitle(tab()) + " - Vireo";
+        SDL_SetWindowTitle(m_window, title.c_str());
+    }
+
+    // --- Scrolling ----------------------------------------------------------
+
+    float maxScroll(const Tab& t) const
+    {
+        if (!t.page)
+            return 0;
+        return std::max(0.f, t.page->contentHeight() - viewport().height);
+    }
+
+    void scrollTo(float y)
+    {
+        Tab& t = tab();
+        float clamped = std::clamp(y, 0.f, maxScroll(t));
+        if (clamped != t.scrollY) {
+            t.scrollY = clamped;
+            m_dirty = true;
+        }
+    }
+
+    void scrollBy(float dy) { scrollTo(tab().scrollY + dy); }
+
+    // --- Focus and fields ---------------------------------------------------
+
+    enum class Focus { Page, Address, Find };
+
+    void setFocus(Focus focus)
+    {
+        if (focus == m_focus)
+            return;
+        m_focus = focus;
+        if (focus == Focus::Page)
+            SDL_StopTextInput(m_window);
+        else
+            SDL_StartTextInput(m_window);
         m_dirty = true;
     }
 
-    void stopEditing()
+    void focusAddress()
     {
-        if (!m_editing)
-            return;
-        m_editing = false;
-        m_selectAll = false;
-        SDL_StopTextInput(m_window);
-        m_dirty = true;
+        m_address.set(displayUrl());
+        setFocus(Focus::Address);
     }
 
     std::string displayUrl() const
     {
-        if (!m_page)
-            return {};
-        std::string url = m_page->url().serialize();
+        if (!tab().page)
+            return tab().job ? tab().job->url.serialize() : std::string {};
+        std::string url = tab().page->url().serialize();
         return url == "about:home" ? std::string {} : url;
     }
 
-    void insertText(std::string_view text)
+    // --- Find in page -------------------------------------------------------
+
+    void openFind()
     {
-        if (m_selectAll) {
-            m_addressText.clear();
-            m_caret = 0;
-            m_selectAll = false;
+        bool wasOpen = m_findOpen;
+        m_findOpen = true;
+        m_find.selectAll = true;
+        m_find.caret = m_find.text.size();
+        setFocus(Focus::Find);
+        if (!wasOpen) {
+            if (tab().page)
+                tab().page->setViewport(viewport()); // the page area got shorter
+            m_findDirty = true;
         }
-        std::string clean;
-        for (char c : text) {
-            if (c != '\n' && c != '\r')
-                clean += c;
-        }
-        m_addressText.insert(m_caret, clean);
-        m_caret += clean.size();
         m_dirty = true;
+    }
+
+    void closeFind()
+    {
+        if (!m_findOpen)
+            return;
+        m_findOpen = false;
+        m_matches.clear();
+        m_matchIndex = -1;
+        setFocus(Focus::Page);
+        if (tab().page)
+            tab().page->setViewport(viewport());
+        m_dirty = true;
+    }
+
+    void updateMatches(bool reveal)
+    {
+        m_findDirty = false;
+        m_matches.clear();
+        m_matchIndex = -1;
+        if (!m_findOpen || !tab().page || m_find.text.empty())
+            return;
+        m_matches = tab().page->findText(m_find.text);
+        if (m_matches.empty())
+            return;
+        // Start at the first match on or below the current scroll position.
+        m_matchIndex = 0;
+        for (size_t i = 0; i < m_matches.size(); ++i) {
+            if (m_matches[i].fixed || m_matches[i].rect.y >= tab().scrollY) {
+                m_matchIndex = static_cast<int>(i);
+                break;
+            }
+        }
+        if (reveal)
+            revealMatch();
+    }
+
+    void stepMatch(int direction)
+    {
+        if (m_findDirty)
+            updateMatches(false);
+        if (m_matches.empty())
+            return;
+        int n = static_cast<int>(m_matches.size());
+        m_matchIndex = ((m_matchIndex + direction) % n + n) % n;
+        revealMatch();
+        m_dirty = true;
+    }
+
+    void revealMatch()
+    {
+        if (m_matchIndex < 0)
+            return;
+        const auto& match = m_matches[static_cast<size_t>(m_matchIndex)];
+        if (match.fixed)
+            return;
+        float view = viewport().height;
+        float y = match.rect.y;
+        if (y < tab().scrollY + 20 || y + match.rect.height > tab().scrollY + view - 20)
+            scrollTo(y - view / 3);
     }
 
     // --- Events -------------------------------------------------------------
@@ -532,7 +851,7 @@ private:
     bool handle(const SDL_Event& event)
     {
         if (event.type == m_loadEvent) {
-            onLoadEvent();
+            onLoadEvent(event.user.data1);
             return true;
         }
         switch (event.type) {
@@ -546,18 +865,23 @@ private:
             break;
         case SDL_EVENT_MOUSE_WHEEL: {
             float y = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
-            scrollBy(-y * kScrollStep);
+            scrollBy(-y * m_config.scrollStep);
             break;
         }
         case SDL_EVENT_MOUSE_MOTION:
             mouseMoved(event.motion.x, event.motion.y);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            mousePressed(event.button.button, event.button.x, event.button.y);
-            break;
+            return mousePressed(event.button.button, event.button.x, event.button.y);
         case SDL_EVENT_TEXT_INPUT:
-            if (m_editing)
-                insertText(event.text.text);
+            if (m_focus == Focus::Address) {
+                m_address.insert(event.text.text);
+                m_dirty = true;
+            } else if (m_focus == Focus::Find) {
+                m_find.insert(event.text.text);
+                updateMatches(true);
+                m_dirty = true;
+            }
             break;
         case SDL_EVENT_KEY_DOWN:
             return keyPressed(event.key.key, event.key.mod);
@@ -572,124 +896,128 @@ private:
         bool ctrl = mod & SDL_KMOD_CTRL;
         bool alt = mod & SDL_KMOD_ALT;
         bool shift = mod & SDL_KMOD_SHIFT;
+        Tab& t = tab();
 
         // Shortcuts that work everywhere.
-        if (ctrl && (key == SDLK_Q || key == SDLK_W))
+        if (ctrl && key == SDLK_Q)
             return false;
+        if (ctrl && key == SDLK_W)
+            return closeTab(m_active);
+        if (ctrl && key == SDLK_T) {
+            if (shift) {
+                if (!m_closedTabs.empty()) {
+                    std::string url = m_closedTabs.back();
+                    m_closedTabs.pop_back();
+                    openTab(url, true);
+                }
+            } else {
+                openTab(m_config.homepage, true);
+                focusAddress();
+            }
+            return true;
+        }
+        if (ctrl && (key == SDLK_TAB || key == SDLK_PAGEDOWN || key == SDLK_PAGEUP)) {
+            int direction = (key == SDLK_PAGEUP || (key == SDLK_TAB && shift)) ? -1 : 1;
+            int n = static_cast<int>(m_tabs.size());
+            selectTab(static_cast<size_t>(((static_cast<int>(m_active) + direction) % n + n) % n));
+            return true;
+        }
+        if (ctrl && key >= SDLK_1 && key <= SDLK_9) {
+            size_t index = key == SDLK_9 ? m_tabs.size() - 1 : static_cast<size_t>(key - SDLK_1);
+            selectTab(std::min(index, m_tabs.size() - 1));
+            return true;
+        }
         if ((ctrl && key == SDLK_L) || key == SDLK_F6) {
-            startEditing();
+            focusAddress();
+            return true;
+        }
+        if (ctrl && key == SDLK_F) {
+            openFind();
+            return true;
+        }
+        if (key == SDLK_F3 || (ctrl && key == SDLK_G)) {
+            if (!m_findOpen)
+                openFind();
+            else
+                stepMatch(shift ? -1 : 1);
             return true;
         }
         if (key == SDLK_F5 || (ctrl && key == SDLK_R)) {
-            reload();
+            reload(t);
             return true;
         }
         if (alt && key == SDLK_LEFT) {
-            goBack();
+            goBack(t);
             return true;
         }
         if (alt && key == SDLK_RIGHT) {
-            goForward();
+            goForward(t);
             return true;
         }
 
-        if (m_editing)
-            return editKey(key, ctrl);
+        if (m_focus == Focus::Address) {
+            if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+                std::string input = m_address.text;
+                setFocus(Focus::Page);
+                navigate(t, input);
+            } else if (key == SDLK_ESCAPE) {
+                setFocus(Focus::Page);
+            } else {
+                m_address.key(key, ctrl);
+            }
+            m_dirty = true;
+            return true;
+        }
+        if (m_focus == Focus::Find) {
+            if (key == SDLK_RETURN || key == SDLK_KP_ENTER)
+                stepMatch(shift ? -1 : 1);
+            else if (key == SDLK_ESCAPE)
+                closeFind();
+            else if (m_find.key(key, ctrl))
+                updateMatches(true);
+            m_dirty = true;
+            return true;
+        }
 
         float page = viewport().height * 0.9f;
         switch (key) {
-        case SDLK_DOWN: scrollBy(kScrollStep); break;
-        case SDLK_UP: scrollBy(-kScrollStep); break;
+        case SDLK_DOWN: scrollBy(m_config.scrollStep); break;
+        case SDLK_UP: scrollBy(-m_config.scrollStep); break;
         case SDLK_PAGEDOWN: scrollBy(page); break;
         case SDLK_PAGEUP: scrollBy(-page); break;
         case SDLK_SPACE: scrollBy(shift ? -page : page); break;
         case SDLK_HOME: scrollTo(0); break;
-        case SDLK_END: scrollTo(maxScroll()); break;
-        case SDLK_BACKSPACE: goBack(); break;
-        case SDLK_ESCAPE: cancelLoad(); break;
+        case SDLK_END: scrollTo(maxScroll(t)); break;
+        case SDLK_BACKSPACE: goBack(t); break;
+        case SDLK_ESCAPE:
+            if (m_findOpen)
+                closeFind();
+            else
+                stopLoading(t);
+            break;
         default: break;
         }
         return true;
     }
 
-    bool editKey(SDL_Keycode key, bool ctrl)
+    float pageTop() const { return static_cast<float>(kChromeHeight); }
+    float pageBottom() const { return static_cast<float>(m_canvas.height() - (m_findOpen ? kFindBarHeight : 0)); }
+
+    std::optional<talon::net::URL> linkAt(float x, float y) const
     {
-        switch (key) {
-        case SDLK_RETURN:
-        case SDLK_KP_ENTER: {
-            std::string input = m_addressText;
-            stopEditing();
-            navigate(input);
-            break;
-        }
-        case SDLK_ESCAPE:
-            stopEditing();
-            break;
-        case SDLK_BACKSPACE:
-            if (m_selectAll) {
-                insertText("");
-            } else if (m_caret > 0) {
-                size_t start = previousCharacter(m_addressText, m_caret);
-                m_addressText.erase(start, m_caret - start);
-                m_caret = start;
-            }
-            break;
-        case SDLK_DELETE:
-            if (m_selectAll) {
-                insertText("");
-            } else if (m_caret < m_addressText.size()) {
-                m_addressText.erase(m_caret, nextCharacter(m_addressText, m_caret) - m_caret);
-            }
-            break;
-        case SDLK_LEFT:
-            m_caret = m_selectAll ? 0 : previousCharacter(m_addressText, m_caret);
-            m_selectAll = false;
-            break;
-        case SDLK_RIGHT:
-            m_caret = m_selectAll ? m_addressText.size() : nextCharacter(m_addressText, m_caret);
-            m_selectAll = false;
-            break;
-        case SDLK_HOME:
-            m_caret = 0;
-            m_selectAll = false;
-            break;
-        case SDLK_END:
-            m_caret = m_addressText.size();
-            m_selectAll = false;
-            break;
-        case SDLK_A:
-            if (ctrl)
-                m_selectAll = true;
-            break;
-        case SDLK_C:
-            if (ctrl)
-                SDL_SetClipboardText(m_addressText.c_str());
-            break;
-        case SDLK_V:
-            if (ctrl) {
-                if (char* text = SDL_GetClipboardText()) {
-                    insertText(text);
-                    SDL_free(text);
-                }
-            }
-            break;
-        default:
-            break;
-        }
-        m_dirty = true;
-        return true;
+        if (!tab().page || y < pageTop() || y >= pageBottom())
+            return std::nullopt;
+        return tab().page->linkAt(x, y - pageTop() + tab().scrollY, tab().scrollY);
     }
 
     void mouseMoved(float x, float y)
     {
         std::string hover;
         SDL_Cursor* cursor = m_arrowCursor;
-        if (y >= kToolbarHeight && m_page) {
-            if (auto link = m_page->linkAt(x, y - kToolbarHeight + m_scrollY, m_scrollY)) {
-                hover = link->serialize();
-                cursor = m_handCursor;
-            }
-        } else if (x >= m_field.x && x < m_field.x + m_field.size && y >= m_field.y && y < m_field.y + kFieldHeight) {
+        if (auto link = linkAt(x, y)) {
+            hover = link->serialize();
+            cursor = m_handCursor;
+        } else if (m_addressField.contains(x, y) || (m_findOpen && m_findField.contains(x, y))) {
             cursor = m_textCursor;
         }
         SDL_SetCursor(cursor);
@@ -699,70 +1027,140 @@ private:
         }
     }
 
-    void mousePressed(uint8_t button, float x, float y)
+    bool mousePressed(uint8_t button, float x, float y)
     {
+        Tab& t = tab();
         if (button == SDL_BUTTON_X1) {
-            goBack();
-            return;
+            goBack(t);
+            return true;
         }
         if (button == SDL_BUTTON_X2) {
-            goForward();
-            return;
+            goForward(t);
+            return true;
+        }
+        bool ctrl = SDL_GetModState() & SDL_KMOD_CTRL;
+
+        // Tab strip: click selects, middle-click or the x closes, + opens.
+        if (y < kTabStripHeight) {
+            for (size_t i = 0; i < m_tabRects.size(); ++i) {
+                if (!m_tabRects[i].contains(x, y))
+                    continue;
+                if (button == SDL_BUTTON_MIDDLE || (button == SDL_BUTTON_LEFT && m_closeRects[i].contains(x, y)))
+                    return closeTab(i);
+                if (button == SDL_BUTTON_LEFT)
+                    selectTab(i);
+                return true;
+            }
+            if (button == SDL_BUTTON_LEFT && m_newTabButton.contains(x, y)) {
+                openTab(m_config.homepage, true);
+                focusAddress();
+            }
+            return true;
+        }
+        if (button == SDL_BUTTON_MIDDLE) {
+            if (auto link = linkAt(x, y))
+                followLink(*link, true);
+            return true;
         }
         if (button != SDL_BUTTON_LEFT)
-            return;
+            return true;
 
-        if (y < kToolbarHeight) {
+        // Toolbar
+        if (y < kChromeHeight) {
             if (m_backButton.contains(x, y))
-                goBack();
+                goBack(t);
             else if (m_forwardButton.contains(x, y))
-                goForward();
+                goForward(t);
             else if (m_reloadButton.contains(x, y))
-                m_job ? cancelLoad() : reload();
-            else if (x >= m_field.x && x < m_field.x + m_field.size)
-                startEditing();
-            return;
+                t.loading() ? stopLoading(t) : reload(t);
+            else if (m_addressField.contains(x, y))
+                focusAddress();
+            return true;
         }
-        stopEditing();
-        if (m_page) {
-            if (auto link = m_page->linkAt(x, y - kToolbarHeight + m_scrollY, m_scrollY))
-                followLink(*link);
+
+        // Find bar
+        if (m_findOpen && y >= pageBottom()) {
+            if (m_findField.contains(x, y))
+                setFocus(Focus::Find);
+            else if (m_findPrevButton.contains(x, y))
+                stepMatch(-1);
+            else if (m_findNextButton.contains(x, y))
+                stepMatch(1);
+            else if (m_findCloseButton.contains(x, y))
+                closeFind();
+            return true;
         }
+
+        setFocus(Focus::Page);
+        if (auto link = linkAt(x, y))
+            followLink(*link, ctrl);
+        return true;
     }
 
     // --- Drawing ------------------------------------------------------------
 
     void resize(int width, int height)
     {
-        width = std::max(width, 200);
-        height = std::max(height, kToolbarHeight + 50);
+        width = std::max(width, 320);
+        height = std::max(height, kChromeHeight + kFindBarHeight + 50);
         if (m_texture)
             SDL_DestroyTexture(m_texture);
         m_texture = SDL_CreateTexture(m_renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, width, height);
         m_canvas.resize(width, height);
-        if (m_page)
-            m_page->setViewport(viewport());
-        scrollTo(m_scrollY);
+        for (auto& t : m_tabs) {
+            if (t->page)
+                t->page->setViewport(viewport());
+        }
+        if (!m_tabs.empty())
+            scrollTo(tab().scrollY);
+        m_findDirty = true;
         m_dirty = true;
+    }
+
+    const talon::layout::Font& uiFont(float size) const { return m_fonts->font({ "sans-serif", size, 400, false }); }
+
+    // Draws `text`, cut to `width` with "..." when it doesn't fit.
+    void drawText(std::string_view text, float x, float baseline, float width, Color color, const talon::layout::Font& font)
+    {
+        std::string shown(text);
+        if (font.measure(shown) > width) {
+            while (!shown.empty() && font.measure(shown + "...") > width) {
+                shown.pop_back();
+                while (!shown.empty() && (static_cast<unsigned char>(shown.back()) & 0xC0) == 0x80)
+                    shown.pop_back(); // don't cut a UTF-8 character in half
+                if (!shown.empty() && static_cast<unsigned char>(shown.back()) >= 0xC0)
+                    shown.pop_back();
+            }
+            shown += "...";
+        }
+        font.draw(m_canvas, shown, x, baseline, color);
     }
 
     void render()
     {
         m_dirty = false;
         int width = m_canvas.width();
-        int height = m_canvas.height();
+        Tab& t = tab();
+        if (m_findDirty)
+            updateMatches(false);
 
         // Page
-        m_canvas.setClip(0, kToolbarHeight, width, height - kToolbarHeight);
-        if (m_page) {
-            m_canvas.fillRect(0, kToolbarHeight, static_cast<float>(width), static_cast<float>(height - kToolbarHeight), m_page->displayList().background);
-            talon::paint::rasterize(m_page->displayList(), m_canvas, 0, static_cast<float>(kToolbarHeight) - m_scrollY,
-                                    static_cast<float>(kToolbarHeight));
+        int top = kChromeHeight;
+        int bottom = static_cast<int>(pageBottom());
+        m_canvas.setClip(0, top, width, bottom - top);
+        Color background = t.page ? t.page->displayList().background : Color { 255, 255, 255, 255 };
+        m_canvas.fillRect(0, static_cast<float>(top), static_cast<float>(width), static_cast<float>(bottom - top), background);
+        if (t.page) {
+            talon::paint::rasterize(t.page->displayList(), m_canvas, 0, static_cast<float>(top) - t.scrollY, static_cast<float>(top));
+            drawMatches();
         }
         drawScrollbar();
         drawStatus();
         m_canvas.resetClip();
+        drawTabStrip();
         drawToolbar();
+        if (m_findOpen)
+            drawFindBar();
 
         SDL_UpdateTexture(m_texture, nullptr, m_canvas.pixels(), width * 4);
         SDL_RenderClear(m_renderer);
@@ -770,48 +1168,103 @@ private:
         SDL_RenderPresent(m_renderer);
     }
 
+    void drawMatches()
+    {
+        for (size_t i = 0; i < m_matches.size(); ++i) {
+            const auto& m = m_matches[i];
+            float y = m.rect.y + pageTop() - (m.fixed ? 0 : tab().scrollY);
+            Color color = static_cast<int>(i) == m_matchIndex ? m_theme.findCurrent : m_theme.findMatch;
+            m_canvas.fillRect(m.rect.x - 1, y, m.rect.width + 2, m.rect.height, color);
+        }
+    }
+
     void drawScrollbar()
     {
-        float max = maxScroll();
+        const Tab& t = tab();
+        float max = maxScroll(t);
         if (max <= 0)
             return;
         float viewHeight = viewport().height;
-        float thumb = std::max(30.f, viewHeight * viewHeight / m_page->contentHeight());
-        float y = kToolbarHeight + (viewHeight - thumb) * (m_scrollY / max);
+        float thumb = std::max(30.f, viewHeight * viewHeight / t.page->contentHeight());
+        float y = pageTop() + (viewHeight - thumb) * (t.scrollY / max);
         m_canvas.fillRect(static_cast<float>(m_canvas.width()) - 9, y + 2, 6, thumb - 4, { 0, 0, 0, 90 });
     }
 
     void drawStatus()
     {
-        const std::string& text = !m_status.empty() ? m_status : m_hoverLink;
+        const std::string& text = !tab().status.empty() ? tab().status : m_hoverLink;
         if (text.empty())
             return;
-        const auto& font = m_fonts->font({ "sans-serif", 12, 400, false });
+        const auto& font = uiFont(12);
         float width = std::min(font.measure(text) + 16, static_cast<float>(m_canvas.width()) * 0.7f);
-        float y = static_cast<float>(m_canvas.height()) - 24;
-        m_canvas.fillRect(0, y, width + 1, 24, kToolbarBorder);
-        m_canvas.fillRect(0, y + 1, width, 23, kToolbarColor);
-        m_canvas.setClip(0, static_cast<int>(y), static_cast<int>(width) - 4, 24);
-        font.draw(m_canvas, text, 8, y + 16, kTextColor);
-        m_canvas.setClip(0, kToolbarHeight, m_canvas.width(), m_canvas.height() - kToolbarHeight);
+        float y = pageBottom() - 24;
+        m_canvas.fillRect(0, y, width + 1, 24, m_theme.border);
+        m_canvas.fillRect(0, y + 1, width, 23, m_theme.toolbar);
+        drawText(text, 8, y + 16, width - 12, m_theme.text, font);
+    }
+
+    void drawTabStrip()
+    {
+        auto width = static_cast<float>(m_canvas.width());
+        m_canvas.fillRect(0, 0, width, kTabStripHeight, m_theme.tabStrip);
+
+        float available = width - 8 - 40;
+        float tabWidth = std::min(kMaxTabWidth, available / static_cast<float>(m_tabs.size()));
+        m_tabRects.clear();
+        m_closeRects.clear();
+        const auto& font = uiFont(13);
+        for (size_t i = 0; i < m_tabs.size(); ++i) {
+            const Tab& t = *m_tabs[i];
+            Rect r { 8 + tabWidth * static_cast<float>(i), 5, tabWidth - 2, kTabStripHeight - 5 };
+            bool active = i == m_active;
+            m_canvas.fillRect(r.x, r.y, r.w, r.h, active ? m_theme.toolbar : m_theme.tab);
+            Rect close { r.x + r.w - 24, r.y + 5, 18, 18 };
+            float textX = r.x + 10;
+            if (t.loading()) {
+                // A pulsing dot while the tab loads.
+                float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(SDL_GetTicks()) / 150.f);
+                Color dot = m_theme.focus;
+                dot.a = static_cast<uint8_t>(120 + 135 * pulse);
+                m_canvas.fillCircle(r.x + 14, r.y + 14, 4, dot);
+                textX = r.x + 24;
+            }
+            bool showClose = r.w > 60;
+            float textEnd = showClose ? close.x - 4 : r.x + r.w - 6;
+            m_canvas.setClip(static_cast<int>(r.x), 0, static_cast<int>(r.w), kTabStripHeight);
+            drawText(tabTitle(t), textX, r.y + 19, textEnd - textX, active ? m_theme.text : m_theme.mutedText, font);
+            m_canvas.resetClip();
+            if (showClose) {
+                float cx = close.x + 9, cy = close.y + 9;
+                m_canvas.drawLine(cx - 4, cy - 4, cx + 4, cy + 4, 1.5f, m_theme.mutedText);
+                m_canvas.drawLine(cx - 4, cy + 4, cx + 4, cy - 4, 1.5f, m_theme.mutedText);
+            }
+            m_tabRects.push_back(r);
+            m_closeRects.push_back(showClose ? close : Rect {});
+        }
+        float plusX = 8 + tabWidth * static_cast<float>(m_tabs.size()) + 6;
+        m_newTabButton = { plusX, 6, 24, 24 };
+        float cx = plusX + 12, cy = 18;
+        m_canvas.drawLine(cx - 6, cy, cx + 6, cy, 2, m_theme.icon);
+        m_canvas.drawLine(cx, cy - 6, cx, cy + 6, 2, m_theme.icon);
     }
 
     void drawToolbar()
     {
         auto width = static_cast<float>(m_canvas.width());
-        m_canvas.fillRect(0, 0, width, kToolbarHeight - 1, kToolbarColor);
-        m_canvas.fillRect(0, kToolbarHeight - 1, width, 1, kToolbarBorder);
+        auto top = static_cast<float>(kTabStripHeight);
+        const Tab& t = tab();
+        m_canvas.fillRect(0, top, width, kToolbarHeight - 1, m_theme.toolbar);
+        m_canvas.fillRect(0, top + kToolbarHeight - 1, width, 1, m_theme.border);
 
-        m_backButton = { 8, 8, 28 };
-        m_forwardButton = { 40, 8, 28 };
-        m_reloadButton = { 72, 8, 28 };
+        m_backButton = { 8, top + 8, 28, 28 };
+        m_forwardButton = { 40, top + 8, 28, 28 };
+        m_reloadButton = { 72, top + 8, 28, 28 };
 
-        // Back / forward chevrons
-        bool canBack = m_historyIndex > 0;
-        bool canForward = m_historyIndex + 1 < static_cast<int>(m_history.size());
-        auto chevron = [&](const Button& b, float direction, bool enabled) {
-            float cx = b.x + b.size / 2, cy = b.y + b.size / 2;
-            Color c = enabled ? kIconColor : kIconDisabled;
+        bool canBack = t.historyIndex > 0;
+        bool canForward = t.historyIndex + 1 < static_cast<int>(t.history.size());
+        auto chevron = [&](const Rect& b, float direction, bool enabled) {
+            float cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+            Color c = enabled ? m_theme.icon : m_theme.iconDisabled;
             m_canvas.drawLine(cx + 3 * direction, cy - 7, cx - 4 * direction, cy, 2, c);
             m_canvas.drawLine(cx - 4 * direction, cy, cx + 3 * direction, cy + 7, 2, c);
         };
@@ -819,56 +1272,121 @@ private:
         chevron(m_forwardButton, -1, canForward);
 
         float cx = m_reloadButton.x + 14, cy = m_reloadButton.y + 14;
-        if (m_job) {
-            // Stop: an X
-            m_canvas.drawLine(cx - 6, cy - 6, cx + 6, cy + 6, 2, kIconColor);
-            m_canvas.drawLine(cx - 6, cy + 6, cx + 6, cy - 6, 2, kIconColor);
+        if (t.loading()) {
+            m_canvas.drawLine(cx - 6, cy - 6, cx + 6, cy + 6, 2, m_theme.icon);
+            m_canvas.drawLine(cx - 6, cy + 6, cx + 6, cy - 6, 2, m_theme.icon);
         } else {
-            // Reload: a circle with a gap and an arrowhead
-            m_canvas.strokeCircle(cx, cy, 7, 2, kIconColor);
-            m_canvas.fillRect(cx + 1, cy - 10, 9, 8, kToolbarColor);
-            m_canvas.drawLine(cx + 1, cy - 7, cx + 6, cy - 10, 2, kIconColor);
-            m_canvas.drawLine(cx + 1, cy - 7, cx + 5, cy - 2, 2, kIconColor);
+            m_canvas.strokeCircle(cx, cy, 7, 2, m_theme.icon);
+            m_canvas.fillRect(cx + 1, cy - 10, 9, 8, m_theme.toolbar);
+            m_canvas.drawLine(cx + 1, cy - 7, cx + 6, cy - 10, 2, m_theme.icon);
+            m_canvas.drawLine(cx + 1, cy - 7, cx + 5, cy - 2, 2, m_theme.icon);
         }
 
-        // Loading: a bar sliding along the bottom of the toolbar
-        if (m_job) {
+        m_addressField = { 108, top + 7, width - 116, kFieldHeight };
+        bool editing = m_focus == Focus::Address;
+        TextField shown;
+        shown.text = displayUrl();
+        drawField(m_addressField, editing ? m_address : shown, editing, "Search or enter address");
+
+        if (t.loading()) {
             constexpr float kBar = 180;
             float travel = width + kBar;
             float x = std::fmod(static_cast<float>(SDL_GetTicks()) * 0.6f, travel) - kBar;
-            m_canvas.fillRect(x, kToolbarHeight - 3, kBar, 3, kFocusColor);
+            m_canvas.fillRect(x, top + kToolbarHeight - 3, kBar, 3, m_theme.focus);
         }
+    }
 
-        // Address field
-        m_field = { 108, 7, width - 116 };
-        float fx = m_field.x, fy = m_field.y, fw = m_field.size;
-        Color border = m_editing ? kFocusColor : kFieldBorder;
-        m_canvas.fillRect(fx, fy, fw, kFieldHeight, border);
-        float inset = m_editing ? 2.f : 1.f;
-        m_canvas.fillRect(fx + inset, fy + inset, fw - inset * 2, kFieldHeight - inset * 2, kFieldColor);
+    void drawField(const Rect& f, const TextField& field, bool focused, std::string_view placeholder)
+    {
+        Color border = focused ? m_theme.focus : m_theme.fieldBorder;
+        m_canvas.fillRect(f.x, f.y, f.w, f.h, border);
+        float inset = focused ? 2.f : 1.f;
+        m_canvas.fillRect(f.x + inset, f.y + inset, f.w - inset * 2, f.h - inset * 2, m_theme.field);
 
-        const auto& font = m_fonts->font({ "sans-serif", 14, 400, false });
-        std::string text = m_editing ? m_addressText : displayUrl();
-        bool placeholder = text.empty() && !m_editing;
-        if (placeholder)
-            text = "Search or enter address";
-
-        float textX = fx + 10;
-        float available = fw - 20;
-        float caretX = m_editing ? font.measure(std::string_view(text).substr(0, m_caret)) : 0;
+        const auto& font = uiFont(14);
+        bool showPlaceholder = field.text.empty() && !focused;
+        std::string_view text = showPlaceholder ? placeholder : std::string_view(field.text);
+        float textX = f.x + 10;
+        float available = f.w - 20;
+        float caretX = focused ? font.measure(std::string_view(field.text).substr(0, field.caret)) : 0;
         float shift = std::max(0.f, caretX - available + 2); // keep the caret visible
-        float baseline = fy + 20;
+        float baseline = f.y + f.h / 2 + 5;
 
-        m_canvas.setClip(static_cast<int>(fx) + 2, static_cast<int>(fy) + 2, static_cast<int>(fw) - 4, kFieldHeight - 4);
-        if (m_editing && m_selectAll && !text.empty())
-            m_canvas.fillRect(textX - shift, fy + 5, font.measure(text), kFieldHeight - 10, kSelectionColor);
-        font.draw(m_canvas, text, textX - shift, baseline, placeholder ? kMutedText : kTextColor);
-        if (m_editing && !m_selectAll)
-            m_canvas.fillRect(textX - shift + caretX, fy + 6, 1.5f, kFieldHeight - 12, kTextColor);
+        m_canvas.setClip(static_cast<int>(f.x) + 2, static_cast<int>(f.y) + 2, static_cast<int>(f.w) - 4, static_cast<int>(f.h) - 4);
+        if (focused && field.selectAll && !field.text.empty())
+            m_canvas.fillRect(textX - shift, f.y + 5, font.measure(field.text), f.h - 10, m_theme.selection);
+        font.draw(m_canvas, text, textX - shift, baseline, showPlaceholder ? m_theme.mutedText : m_theme.text);
+        if (focused && !field.selectAll)
+            m_canvas.fillRect(textX - shift + caretX, f.y + 6, 1.5f, f.h - 12, m_theme.text);
         m_canvas.resetClip();
     }
 
-    static constexpr int kFieldHeight = 30;
+    void drawFindBar()
+    {
+        auto width = static_cast<float>(m_canvas.width());
+        float top = pageBottom();
+        m_canvas.fillRect(0, top, width, 1, m_theme.border);
+        m_canvas.fillRect(0, top + 1, width, kFindBarHeight - 1, m_theme.toolbar);
+
+        const auto& font = uiFont(13);
+        font.draw(m_canvas, "Find", 12, top + 24, m_theme.text);
+        m_findField = { 50, top + 5, std::min(320.f, width - 260), kFieldHeight - 2 };
+        drawField(m_findField, m_find, m_focus == Focus::Find, "Find in page");
+
+        float x = m_findField.x + m_findField.w + 12;
+        std::string count;
+        if (!m_find.text.empty())
+            count = m_matches.empty() ? "No matches" : std::to_string(m_matchIndex + 1) + " of " + std::to_string(m_matches.size());
+        Color countColor = m_matches.empty() && !m_find.text.empty() ? Color { 200, 60, 50, 255 } : m_theme.mutedText;
+        font.draw(m_canvas, count, x, top + 24, countColor);
+        x += std::max(90.f, font.measure(count) + 12);
+
+        m_findPrevButton = { x, top + 7, 24, 24 };
+        m_findNextButton = { x + 28, top + 7, 24, 24 };
+        auto arrow = [&](const Rect& b, float direction) {
+            float cx = b.x + 12, cy = b.y + 12;
+            m_canvas.drawLine(cx - 6, cy + 3 * direction, cx, cy - 3 * direction, 2, m_theme.icon);
+            m_canvas.drawLine(cx, cy - 3 * direction, cx + 6, cy + 3 * direction, 2, m_theme.icon);
+        };
+        arrow(m_findPrevButton, 1);
+        arrow(m_findNextButton, -1);
+
+        m_findCloseButton = { width - 34, top + 7, 24, 24 };
+        float cx = m_findCloseButton.x + 12, cy = m_findCloseButton.y + 12;
+        m_canvas.drawLine(cx - 5, cy - 5, cx + 5, cy + 5, 1.5f, m_theme.icon);
+        m_canvas.drawLine(cx - 5, cy + 5, cx + 5, cy - 5, 1.5f, m_theme.icon);
+    }
+
+    // --- Snapshots for testing ---------------------------------------------
+    // VIREO_SNAPSHOT=out.png saves the window as a PNG and quits once every
+    // tab has loaded; VIREO_SNAPSHOT_FIND=words opens the find bar first.
+
+    bool snapshotReady()
+    {
+        const char* path = std::getenv("VIREO_SNAPSHOT");
+        if (!path)
+            return false;
+        if (std::any_of(m_tabs.begin(), m_tabs.end(), [](const auto& t) { return t->loading() || !t->page; }))
+            return false;
+        if (const char* find = std::getenv("VIREO_SNAPSHOT_FIND"); find && !m_snapshotFindDone) {
+            m_snapshotFindDone = true;
+            openFind();
+            m_find.set(find);
+            m_find.selectAll = false;
+            updateMatches(true);
+        }
+        render();
+        m_canvas.writePng(path);
+        return true;
+    }
+
+    struct RetiredLoad {
+        std::shared_ptr<LoadJob> job;
+        std::jthread thread;
+    };
+
+    Config m_config;
+    Theme m_theme;
 
     SDL_Window* m_window = nullptr;
     SDL_Renderer* m_renderer = nullptr;
@@ -877,46 +1395,43 @@ private:
     SDL_Cursor* m_handCursor = nullptr;
     SDL_Cursor* m_textCursor = nullptr;
 
-    struct RetiredLoad {
-        std::shared_ptr<LoadJob> job;
-        std::jthread thread;
-    };
-
-    std::unique_ptr<talon::layout::FontProvider> m_fonts;     // the window's own text (toolbar, built-in pages)
-    std::unique_ptr<talon::layout::FontProvider> m_pageFonts; // the current page's fonts (declared before the page)
-    std::unique_ptr<talon::Page> m_page;
-
-    Uint32 m_loadEvent = 0;
-    std::shared_ptr<LoadJob> m_job;
-    std::jthread m_jobThread;
-    std::vector<RetiredLoad> m_retired;
+    std::unique_ptr<talon::layout::FontProvider> m_fonts; // the window's own text and built-in pages
     talon::gfx::Canvas m_canvas;
     bool m_dirty = true;
-    float m_scrollY = 0;
+    Uint32 m_loadEvent = 0;
 
-    std::vector<talon::net::URL> m_history;
-    int m_historyIndex = -1;
+    std::vector<std::unique_ptr<Tab>> m_tabs;
+    size_t m_active = 0;
+    std::vector<std::string> m_closedTabs;
+    std::vector<RetiredLoad> m_retired;
 
-    bool m_editing = false;
-    bool m_selectAll = false;
-    std::string m_addressText;
-    size_t m_caret = 0;
+    Focus m_focus = Focus::Page;
+    TextField m_address;
+    TextField m_find;
+    bool m_findOpen = false;
+    bool m_findDirty = false;
+    std::vector<talon::Page::TextMatch> m_matches;
+    int m_matchIndex = -1;
+    bool m_snapshotFindDone = false;
 
     std::string m_hoverLink;
-    std::string m_status;
 
-    Button m_backButton {}, m_forwardButton {}, m_reloadButton {};
-    Button m_field {}; // x, y and width (in `size`)
+    std::vector<Rect> m_tabRects, m_closeRects;
+    Rect m_newTabButton, m_backButton, m_forwardButton, m_reloadButton, m_addressField;
+    Rect m_findField, m_findPrevButton, m_findNextButton, m_findCloseButton;
 };
 
 } // namespace
 
-int runBrowser(const std::string& initialInput)
+int runBrowser(const std::vector<std::string>& inputs)
 {
-    BrowserWindow window;
+    Config config = loadConfig();
+    for (const auto& warning : config.warnings)
+        std::cerr << "vireo: " << warning << "\n";
+    BrowserWindow window(std::move(config));
     if (!window.init())
         return 1;
-    window.openInitial(initialInput);
+    window.openInitial(inputs);
     return window.run();
 }
 

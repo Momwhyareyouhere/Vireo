@@ -1,11 +1,13 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace vireo {
 
-// Opens the browser window and runs until it is closed. `initialInput` is
-// what the user passed on the command line (URL, file or empty).
-int runBrowser(const std::string& initialInput);
+// Opens the browser window and runs until it is closed. `inputs` are the
+// URLs or files from the command line, one tab each (none: restore the last
+// session or open the home page).
+int runBrowser(const std::vector<std::string>& inputs);
 
 } // namespace vireo
