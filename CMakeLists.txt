@@ -47,6 +47,7 @@ add_library(talon STATIC
     src/talon/svg/Svg.cpp
     src/talon/paint/Color.cpp
     src/talon/paint/DisplayList.cpp
+    src/talon/paint/Gradient.cpp
     src/talon/Page.cpp
 )
 target_include_directories(talon PUBLIC src)

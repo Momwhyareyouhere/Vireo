@@ -11,6 +11,7 @@
 #include <iostream>
 
 #include "talon/html/Parser.h"
+#include "talon/paint/Gradient.h"
 #include "talon/svg/Svg.h"
 #include "talon/text/Encoding.h"
 
@@ -225,6 +226,13 @@ public:
 
     std::shared_ptr<const gfx::Image> backgroundImage(std::string_view cssValue) const override
     {
+        if (cssValue.find("gradient(") != std::string_view::npos) {
+            std::string key(cssValue);
+            auto it = m_gradients.find(key);
+            if (it == m_gradients.end())
+                it = m_gradients.emplace(key, paint::gradientImage(cssValue)).first;
+            return it->second;
+        }
         auto url = resolveCss(cssValue);
         return url ? find(*url) : nullptr;
     }
@@ -250,6 +258,7 @@ public:
     net::URL m_base;
     std::unordered_map<const dom::Element*, std::string> m_elements; // <img> -> URL
     std::unordered_map<std::string, std::shared_ptr<const gfx::Image>> m_images;
+    mutable std::unordered_map<std::string, std::shared_ptr<const gfx::Image>> m_gradients;
 };
 
 Page::Page(layout::FontProvider& fonts, const layout::Viewport& viewport)

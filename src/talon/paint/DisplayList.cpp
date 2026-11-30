@@ -5,6 +5,8 @@
 #include <cmath>
 #include <sstream>
 
+#include "talon/css/Length.h"
+#include "talon/gfx/Path.h"
 #include "talon/paint/Color.h"
 #include "talon/svg/Svg.h"
 
@@ -82,12 +84,49 @@ int listItemNumber(const dom::Element& item)
     return number;
 }
 
+// Splits on whitespace outside parentheses: "0 1px rgba(0, 0, 0, .2)" -> 3 words.
 std::vector<std::string> words(std::string_view s)
 {
     std::vector<std::string> out;
-    std::istringstream stream { std::string(s) };
-    for (std::string w; stream >> w;)
-        out.push_back(w);
+    std::string current;
+    int depth = 0;
+    for (char c : s) {
+        if (c == '(')
+            ++depth;
+        else if (c == ')')
+            --depth;
+        if ((c == ' ' || c == '\t' || c == '\n') && depth == 0) {
+            if (!current.empty())
+                out.push_back(std::move(current));
+            current.clear();
+        } else {
+            current += c;
+        }
+    }
+    if (!current.empty())
+        out.push_back(std::move(current));
+    return out;
+}
+
+// "a, b(c, d), e" -> ["a", "b(c, d)", "e"]
+std::vector<std::string> commaLayers(std::string_view s)
+{
+    std::vector<std::string> out;
+    std::string current;
+    int depth = 0;
+    for (char c : s) {
+        if (c == '(')
+            ++depth;
+        else if (c == ')')
+            --depth;
+        if (c == ',' && depth == 0) {
+            out.push_back(current);
+            current.clear();
+        } else {
+            current += c;
+        }
+    }
+    out.push_back(current);
     return out;
 }
 
@@ -216,6 +255,120 @@ private:
         return c;
     }
 
+    using Radii = std::array<float, 8>;
+
+    float lengthOf(const css::ComputedStyle& s, std::string_view value, float base) const
+    {
+        css::LengthContext context;
+        context.fontSize = fontSizeOf(s);
+        context.percentBase = base;
+        return std::max(0.f, css::resolveLength(value, context).value_or(0));
+    }
+
+    // The box's corner radii for rect `r`, scaled down if they overlap
+    // (CSS Backgrounds 3, 5.5). nullopt if all corners are square.
+    std::optional<Radii> cornerRadii(const css::ComputedStyle& s, const Rect& r) const
+    {
+        static const char* names[] = { "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius" };
+        Radii radii {};
+        bool any = false;
+        for (int i = 0; i < 4; ++i) {
+            const std::string& v = prop(s, names[i]);
+            if (v.empty())
+                continue;
+            auto parts = words(v);
+            if (parts.empty())
+                continue;
+            float x = lengthOf(s, parts[0], r.width);
+            float y = parts.size() > 1 ? lengthOf(s, parts[1], r.height) : (parts[0].ends_with('%') ? lengthOf(s, parts[0], r.height) : x);
+            radii[static_cast<size_t>(2 * i)] = x;
+            radii[static_cast<size_t>(2 * i + 1)] = y;
+            any = any || (x > 0 && y > 0);
+        }
+        if (!any)
+            return std::nullopt;
+        float f = 1;
+        auto limit = [&](float side, float a, float b) {
+            if (a + b > side && a + b > 0)
+                f = std::min(f, side / (a + b));
+        };
+        limit(r.width, radii[0], radii[2]);
+        limit(r.width, radii[6], radii[4]);
+        limit(r.height, radii[1], radii[7]);
+        limit(r.height, radii[3], radii[5]);
+        for (float& v : radii)
+            v *= f;
+        return radii;
+    }
+
+    // Radii for the padding box: the outer ones minus the border widths.
+    static Radii innerRadii(const Radii& r, const layout::Edges& b)
+    {
+        return { std::max(0.f, r[0] - b.left), std::max(0.f, r[1] - b.top), std::max(0.f, r[2] - b.right), std::max(0.f, r[3] - b.top),
+                 std::max(0.f, r[4] - b.right), std::max(0.f, r[5] - b.bottom), std::max(0.f, r[6] - b.left), std::max(0.f, r[7] - b.bottom) };
+    }
+
+    void addRoundRect(const Rect& r, const Radii& radii, gfx::Color color)
+    {
+        color = faded(color);
+        if (color.a == 0 || r.width <= 0 || r.height <= 0)
+            return;
+        DisplayItem item;
+        item.kind = DisplayItem::Kind::RoundRect;
+        item.x = r.x;
+        item.y = r.y;
+        item.width = r.width;
+        item.height = r.height;
+        item.radii = radii;
+        item.color = color;
+        push(std::move(item));
+    }
+
+    // box-shadow: offset-x offset-y [blur [spread]] [color] [inset], comma-separated
+    void paintShadows(const LayoutBox& box, const Rect& border, const std::optional<Radii>& radii, gfx::Color currentColor)
+    {
+        const css::ComputedStyle& s = *box.style;
+        const std::string& value = prop(s, "box-shadow");
+        if (value.empty() || value == "none")
+            return;
+        auto layers = commaLayers(value);
+        for (auto it = layers.rbegin(); it != layers.rend(); ++it) { // the first shadow is on top
+            std::vector<float> lengths;
+            std::optional<gfx::Color> color;
+            bool inset = false;
+            for (const std::string& token : words(*it)) {
+                css::LengthContext context;
+                context.fontSize = fontSizeOf(s);
+                if (token == "inset")
+                    inset = true;
+                else if (auto length = css::resolveLength(token, context); length && lengths.size() < 4)
+                    lengths.push_back(*length);
+                else if (auto c = parseColor(token, currentColor))
+                    color = c;
+            }
+            if (inset || lengths.size() < 2)
+                continue; // inset shadows aren't drawn yet
+            float blur = lengths.size() > 2 ? std::max(0.f, lengths[2]) : 0;
+            float spread = lengths.size() > 3 ? lengths[3] : 0;
+            DisplayItem item;
+            item.kind = DisplayItem::Kind::Shadow;
+            item.x = border.x + lengths[0] - spread;
+            item.y = border.y + lengths[1] - spread;
+            item.width = border.width + 2 * spread;
+            item.height = border.height + 2 * spread;
+            if (item.width <= 0 || item.height <= 0)
+                continue;
+            if (radii) {
+                for (size_t i = 0; i < 8; ++i)
+                    item.radii[i] = (*radii)[i] > 0 ? std::max(0.f, (*radii)[i] + spread) : 0;
+            }
+            item.blur = blur;
+            item.color = faded(color.value_or(gfx::Color { 0, 0, 0, 255 }));
+            if (item.color.a > 0)
+                push(std::move(item));
+        }
+    }
+
     void addRect(float x, float y, float w, float h, gfx::Color color)
     {
         color = faded(color);
@@ -283,6 +436,8 @@ private:
 
         if (visible) {
             Rect border = box.borderBox();
+            auto radii = cornerRadii(s, border);
+            paintShadows(box, border, radii, color);
             // CSS mask icons are a colored box cut into a shape; without mask
             // support, a solid square is worse than nothing.
             auto masked = [&](std::string_view name) {
@@ -291,20 +446,45 @@ private:
             };
             bool hasMask = masked("mask-image") || masked("-webkit-mask-image") || masked("mask") || masked("-webkit-mask");
             if (&box != m_skipBackground && !hasMask) {
-                if (auto background = parseColor(prop(s, "background-color"), color))
-                    addRect(border.x, border.y, border.width, border.height, *background);
+                if (auto background = parseColor(prop(s, "background-color"), color)) {
+                    if (radii)
+                        addRoundRect(border, *radii, *background);
+                    else
+                        addRect(border.x, border.y, border.width, border.height, *background);
+                }
                 if (m_images) {
                     if (auto image = m_images->backgroundImage(prop(s, "background-image")))
-                        paintBackgroundImage(box, std::move(image));
+                        paintBackgroundImage(box, std::move(image), radii);
                 }
             }
             auto sideColor = [&](std::string_view side) {
                 return parseColor(prop(s, "border-" + std::string(side) + "-color"), color).value_or(color);
             };
-            addRect(border.x, border.y, border.width, box.border.top, sideColor("top"));
-            addRect(border.x, border.bottom() - box.border.bottom, border.width, box.border.bottom, sideColor("bottom"));
-            addRect(border.x, border.y, box.border.left, border.height, sideColor("left"));
-            addRect(border.right() - box.border.right, border.y, box.border.right, border.height, sideColor("right"));
+            bool anyBorder = box.border.top > 0 || box.border.right > 0 || box.border.bottom > 0 || box.border.left > 0;
+            if (radii && anyBorder) {
+                // A rounded border: the ring between the border and padding boxes.
+                DisplayItem ring;
+                ring.kind = DisplayItem::Kind::RoundBorder;
+                ring.x = border.x;
+                ring.y = border.y;
+                ring.width = border.width;
+                ring.height = border.height;
+                ring.radii = *radii;
+                Rect inner = box.paddingBox();
+                ring.innerX = inner.x;
+                ring.innerY = inner.y;
+                ring.innerWidth = inner.width;
+                ring.innerHeight = inner.height;
+                ring.innerRadii = innerRadii(*radii, box.border);
+                ring.color = faded(sideColor(box.border.top > 0 ? "top" : box.border.left > 0 ? "left" : box.border.bottom > 0 ? "bottom" : "right"));
+                if (ring.color.a > 0)
+                    push(std::move(ring));
+            } else {
+                addRect(border.x, border.y, border.width, box.border.top, sideColor("top"));
+                addRect(border.x, border.bottom() - box.border.bottom, border.width, box.border.bottom, sideColor("bottom"));
+                addRect(border.x, border.y, box.border.left, border.height, sideColor("left"));
+                addRect(border.right() - box.border.right, border.y, box.border.right, border.height, sideColor("right"));
+            }
 
             if (box.replaced && box.element() && m_controls) {
                 const std::string& tag = box.element()->tagName();
@@ -324,7 +504,7 @@ private:
             auto image = isImg && m_images ? m_images->image(*box.element()) : nullptr;
             if (image && box.content.width > 0 && box.content.height > 0) {
                 Rect c = box.content;
-                addImage(std::move(image), c.x, c.y, c.width, c.height, false, false, c);
+                addImage(std::move(image), c.x, c.y, c.width, c.height, false, false, c, radii ? std::optional<Radii>(innerRadii(*radii, box.border)) : std::nullopt, box.paddingBox());
             } else if (isImg && box.content.width > 0 && box.content.height > 0) {
                 // Not loaded (or not decodable): outline where it would go.
                 gfx::Color placeholder { 0, 0, 0, 40 };
@@ -345,10 +525,15 @@ private:
             const std::string& v = prop(s, name);
             clips = clips || v == "hidden" || v == "clip" || v == "auto" || v == "scroll";
         }
+        std::optional<Radii> clipRadii = clips ? cornerRadii(s, box.borderBox()) : std::nullopt;
         if (clips)
             pushClip(box.paddingBox());
+        if (clipRadii)
+            m_roundClips.push_back({ box.paddingBox(), innerRadii(*clipRadii, box.border) });
         for (const auto& child : box.children)
             paintBox(*child);
+        if (clipRadii)
+            m_roundClips.pop_back();
         if (clips)
             popClip();
         m_opacity = savedOpacity;
@@ -364,8 +549,14 @@ private:
         return z;
     }
 
-    void addImage(std::shared_ptr<const gfx::Image> image, float x, float y, float w, float h, bool repeatX, bool repeatY, const Rect& clip)
+    void addImage(std::shared_ptr<const gfx::Image> image, float x, float y, float w, float h, bool repeatX, bool repeatY, const Rect& clip,
+                  std::optional<Radii> radii = std::nullopt, Rect maskRect = {})
     {
+        // Inside a rounded overflow: hidden box, images take its rounding.
+        if (!radii && !m_roundClips.empty()) {
+            radii = m_roundClips.back().radii;
+            maskRect = m_roundClips.back().rect;
+        }
         if (w < 0.5f || h < 0.5f || m_opacity < 0.5f) // partial opacity on images isn't supported yet
             return;
         DisplayItem item;
@@ -381,15 +572,27 @@ private:
         item.clipY = clip.y;
         item.clipWidth = clip.width;
         item.clipHeight = clip.height;
+        if (radii) {
+            item.rounded = true;
+            item.radii = *radii;
+            item.maskX = maskRect.x;
+            item.maskY = maskRect.y;
+            item.maskWidth = maskRect.width;
+            item.maskHeight = maskRect.height;
+        }
         push(std::move(item));
     }
 
-    void paintBackgroundImage(const LayoutBox& box, std::shared_ptr<const gfx::Image> image)
+    void paintBackgroundImage(const LayoutBox& box, std::shared_ptr<const gfx::Image> image, const std::optional<Radii>& radii)
     {
         const css::ComputedStyle& s = *box.style;
         float fs = fontSizeOf(s);
         Rect area = box.paddingBox();
-        auto iw = static_cast<float>(image->width), ih = static_cast<float>(image->height);
+        // Gradients have no natural size: they fill the area.
+        auto iw = image->width > 0 ? static_cast<float>(image->width) : area.width;
+        auto ih = image->height > 0 ? static_cast<float>(image->height) : area.height;
+        if (iw <= 0 || ih <= 0)
+            return;
 
         // background-size
         float tw = iw, th = ih;
@@ -459,7 +662,7 @@ private:
             repeatX = repeat[0] != "no-repeat";
             repeatY = repeat[1] != "no-repeat";
         }
-        addImage(std::move(image), x, y, tw, th, repeatX, repeatY, box.borderBox());
+        addImage(std::move(image), x, y, tw, th, repeatX, repeatY, box.borderBox(), radii, box.borderBox());
     }
 
     void addLine(float x1, float y1, float x2, float y2, float thickness, gfx::Color color)
@@ -707,6 +910,11 @@ private:
     };
     std::vector<Deferred> m_deferred;
     const LayoutBox* m_painting = nullptr; // the deferred box being painted now
+    struct RoundClip {
+        Rect rect;
+        Radii radii;
+    };
+    std::vector<RoundClip> m_roundClips; // rounded overflow: hidden boxes we're inside
     bool m_inFixed = false;
     std::vector<Rect> m_clips;
 };
@@ -729,8 +937,27 @@ void drawImageItem(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, 
         return;
     int tw = std::max(1, static_cast<int>(std::lround(item.tileWidth)));
     int th = std::max(1, static_cast<int>(std::lround(item.tileHeight)));
-    if (!item.scaled || item.scaled->width != tw || item.scaled->height != th)
-        item.scaled = std::make_shared<gfx::Image>(item.image->vector ? item.image->vector->render(tw, th) : gfx::scaleImage(*item.image, tw, th));
+    if (!item.scaled || item.scaled->width != tw || item.scaled->height != th) {
+        auto scaled = std::make_shared<gfx::Image>(item.image->vector ? item.image->vector->render(tw, th) : gfx::scaleImage(*item.image, tw, th));
+        // One tile covering the whole box (a gradient, or no-repeat) can be rounded.
+        bool singleTile = (!item.repeatX || static_cast<float>(tw) >= item.clipWidth - 0.5f)
+            && (!item.repeatY || static_cast<float>(th) >= item.clipHeight - 0.5f);
+        if (item.rounded && singleTile) {
+            // Round the corners off: multiply alpha by the rounded mask's coverage.
+            gfx::Canvas mask(tw, th);
+            mask.enableAlpha();
+            mask.clear({ 0, 0, 0, 0 });
+            auto path = gfx::Path::roundedRect(item.maskX - item.x, item.maskY - item.y, item.maskWidth, item.maskHeight, item.radii);
+            gfx::fillPolygons(mask, path.flatten({}), gfx::FillRule::NonZero, { 255, 255, 255, 255 });
+            for (size_t i = 0; i < scaled->pixels.size(); ++i) {
+                uint32_t p = scaled->pixels[i];
+                uint32_t coverage = mask.pixels()[i] >> 24;
+                uint32_t alpha = ((p >> 24) * coverage + 127) / 255;
+                scaled->pixels[i] = (alpha << 24) | (p & 0xFFFFFF);
+            }
+        }
+        item.scaled = std::move(scaled);
+    }
 
     int savedX0 = canvas.clipLeft(), savedY0 = canvas.clipTop(), savedX1 = canvas.clipRight(), savedY1 = canvas.clipBottom();
     int x0 = std::max(savedX0, static_cast<int>(std::floor(item.clipX + offsetX)));
@@ -761,6 +988,63 @@ void drawImageItem(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, 
             break;
     }
     canvas.setClip(savedX0, savedY0, savedX1 - savedX0, savedY1 - savedY0);
+}
+
+// Three box blurs of radius r approximate a Gaussian blur.
+void boxBlur(std::vector<float>& data, int width, int height, int r)
+{
+    std::vector<float> line(static_cast<size_t>(std::max(width, height)));
+    auto pass = [&](int count, int length, auto index) {
+        for (int c = 0; c < count; ++c) {
+            float sum = 0;
+            auto scale = 1.f / static_cast<float>(2 * r + 1);
+            for (int i = -r; i <= r; ++i)
+                sum += i >= 0 && i < length ? data[index(c, i)] : 0;
+            for (int i = 0; i < length; ++i) {
+                line[static_cast<size_t>(i)] = sum * scale;
+                int out = i - r, in = i + r + 1;
+                sum += (in < length ? data[index(c, in)] : 0) - (out >= 0 ? data[index(c, out)] : 0);
+            }
+            for (int i = 0; i < length; ++i)
+                data[index(c, i)] = line[static_cast<size_t>(i)];
+        }
+    };
+    for (int round = 0; round < 3; ++round) {
+        pass(height, width, [&](int row, int i) { return static_cast<size_t>(row) * width + i; });
+        pass(width, height, [&](int col, int i) { return static_cast<size_t>(i) * width + col; });
+    }
+}
+
+void drawShadow(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, float offsetY)
+{
+    if (!item.shadowMask) {
+        int pad = static_cast<int>(std::ceil(item.blur)) + 2;
+        int w = static_cast<int>(std::ceil(item.width)) + 2 * pad;
+        int h = static_cast<int>(std::ceil(item.height)) + 2 * pad;
+        if (static_cast<int64_t>(w) * h > 16'000'000)
+            return;
+        gfx::Canvas shape(w, h);
+        shape.enableAlpha();
+        shape.clear({ 0, 0, 0, 0 });
+        auto path = gfx::Path::roundedRect(static_cast<float>(pad), static_cast<float>(pad), item.width, item.height, item.radii);
+        gfx::fillPolygons(shape, path.flatten({}), gfx::FillRule::NonZero, { 255, 255, 255, 255 });
+        std::vector<float> alpha(static_cast<size_t>(w) * h);
+        for (size_t i = 0; i < alpha.size(); ++i)
+            alpha[i] = static_cast<float>(shape.pixels()[i] >> 24);
+        int radius = static_cast<int>(std::lround(item.blur / 2)); // CSS blur radius = 2 sigma
+        if (radius > 0)
+            boxBlur(alpha, w, h, radius);
+        auto mask = std::make_shared<std::vector<uint8_t>>(alpha.size());
+        for (size_t i = 0; i < alpha.size(); ++i)
+            (*mask)[i] = static_cast<uint8_t>(std::clamp(alpha[i], 0.f, 255.f));
+        item.shadowMask = std::move(mask);
+        item.shadowWidth = w;
+        item.shadowHeight = h;
+        item.shadowPad = pad;
+    }
+    int x = static_cast<int>(std::floor(item.x + offsetX)) - item.shadowPad;
+    int y = static_cast<int>(std::floor(item.y + offsetY)) - item.shadowPad;
+    canvas.drawMask(x, y, item.shadowMask->data(), item.shadowWidth, item.shadowHeight, item.shadowWidth, item.color);
 }
 
 } // namespace
@@ -806,6 +1090,9 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
         } else if (item.kind == DisplayItem::Kind::Image) {
             y0 = item.clipY + offsetY;
             y1 = y0 + item.clipHeight;
+        } else if (item.kind == DisplayItem::Kind::Shadow) {
+            y0 -= item.blur + 2;
+            y1 += item.blur + 2;
         } else if (item.kind == DisplayItem::Kind::Line) {
             y0 = std::min(item.y, item.y2) + offsetY - item.width;
             y1 = std::max(item.y, item.y2) + offsetY + item.width;
@@ -835,6 +1122,21 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
             break;
         case DisplayItem::Kind::Line:
             canvas.drawLine(item.x + offsetX, item.y + offsetY, item.x2 + offsetX, item.y2 + offsetY, item.width, item.color);
+            break;
+        case DisplayItem::Kind::RoundRect: {
+            auto path = gfx::Path::roundedRect(item.x + offsetX, item.y + offsetY, item.width, item.height, item.radii);
+            gfx::fillPolygons(canvas, path.flatten({}), gfx::FillRule::NonZero, item.color);
+            break;
+        }
+        case DisplayItem::Kind::RoundBorder: {
+            auto ring = gfx::Path::roundedRect(item.x + offsetX, item.y + offsetY, item.width, item.height, item.radii).flatten({});
+            auto inner = gfx::Path::roundedRect(item.innerX + offsetX, item.innerY + offsetY, item.innerWidth, item.innerHeight, item.innerRadii).flatten({});
+            ring.insert(ring.end(), inner.begin(), inner.end());
+            gfx::fillPolygons(canvas, ring, gfx::FillRule::EvenOdd, item.color);
+            break;
+        }
+        case DisplayItem::Kind::Shadow:
+            drawShadow(item, canvas, offsetX, offsetY);
             break;
         case DisplayItem::Kind::PushClip:
         case DisplayItem::Kind::PopClip:

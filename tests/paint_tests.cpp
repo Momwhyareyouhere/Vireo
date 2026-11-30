@@ -235,6 +235,56 @@ int main()
         }());
     }
 
+    // --- Rounded corners, shadows, gradients ---
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='margin:10px;width:100px;height:60px;background:#f00;border-radius:20px'></div>", fonts);
+        gfx::Canvas canvas = render(*page);
+        expectEqual("rounded: middle is filled", colorString(canvas.pixel(60, 40)), "255,0,0,255");
+        expectEqual("rounded: corner is cut", colorString(canvas.pixel(11, 11)), "255,255,255,255");
+        expectEqual("rounded: edge middle is filled", colorString(canvas.pixel(60, 11)), "255,0,0,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='width:80px;height:80px;background:#00f;border-radius:50%'></div>", fonts);
+        gfx::Canvas canvas = render(*page);
+        expectEqual("50% makes a circle: center", colorString(canvas.pixel(40, 40)), "0,0,255,255");
+        expectEqual("50% makes a circle: corner empty", colorString(canvas.pixel(5, 5)), "255,255,255,255");
+        expectEqual("50% makes a circle: edge filled", colorString(canvas.pixel(40, 2)), "0,0,255,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='margin:5px;width:60px;height:60px;border:6px solid #0f0;border-radius:16px'></div>", fonts);
+        gfx::Canvas canvas = render(*page);
+        expectEqual("rounded border: on the ring", colorString(canvas.pixel(40, 7)), "0,255,0,255");
+        expectEqual("rounded border: inside is empty", colorString(canvas.pixel(40, 40)), "255,255,255,255");
+        expectEqual("rounded border: outer corner cut", colorString(canvas.pixel(6, 6)), "255,255,255,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='margin:30px;width:40px;height:40px;background:#fff;box-shadow:10px 10px 0 #000'></div>", fonts);
+        gfx::Canvas canvas = render(*page);
+        expectEqual("hard shadow, offset", colorString(canvas.pixel(75, 75)), "0,0,0,255");
+        expectEqual("shadow under the box", colorString(canvas.pixel(50, 50)), "255,255,255,255");
+        expectEqual("no shadow outside", colorString(canvas.pixel(25, 75)), "255,255,255,255");
+        auto blurred = pageFrom("<body style='margin:0'><div style='margin:30px;width:40px;height:40px;box-shadow:0 0 20px #000'></div>", fonts);
+        gfx::Canvas soft = render(*blurred);
+        auto edge = soft.pixel(28, 50), far = soft.pixel(15, 50);
+        expect("blur fades out", edge.r < far.r && far.r < 255);
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='width:100px;height:20px;background:linear-gradient(to right, #000, #fff)'></div>", fonts);
+        gfx::Canvas canvas = render(*page);
+        auto left = canvas.pixel(2, 10), middle = canvas.pixel(50, 10), right = canvas.pixel(97, 10);
+        expect("linear gradient goes dark to light", left.r < 15 && right.r > 240);
+        expect("linear gradient middle is gray", middle.r > 110 && middle.r < 145);
+        auto vertical = render(*pageFrom("<body style='margin:0'><div style='width:20px;height:100px;background:linear-gradient(#f00, #00f)'></div>", fonts));
+        expect("default direction is to bottom", vertical.pixel(10, 2).r > 240 && vertical.pixel(10, 97).b > 240);
+        auto stops = render(*pageFrom("<body style='margin:0'><div style='width:100px;height:10px;background:linear-gradient(90deg, red 50%, blue 50%)'></div>", fonts));
+        expect("hard stops", stops.pixel(40, 5).r == 255 && stops.pixel(60, 5).b == 255);
+        auto radial = render(*pageFrom("<body style='margin:0'><div style='width:100px;height:100px;background:radial-gradient(circle, #fff 0, #000 50px)'></div>", fonts));
+        expect("radial: light center, dark edge", radial.pixel(50, 50).r > 240 && radial.pixel(98, 50).r < 15);
+        auto rounded = render(*pageFrom("<body style='margin:0'><div style='width:60px;height:60px;border-radius:50%;background:linear-gradient(#f00,#f00)'></div>", fonts));
+        expectEqual("gradients get rounded corners", colorString(rounded.pixel(3, 3)), "255,255,255,255");
+        expectEqual("rounded gradient center", colorString(rounded.pixel(30, 30)), "255,0,0,255");
+    }
+
     // --- Page: links and anchors ---
     {
         auto page = pageFrom("<body style='margin:0'><p style='margin:0'>go <a href='/next?x=1'>here</a></p>"

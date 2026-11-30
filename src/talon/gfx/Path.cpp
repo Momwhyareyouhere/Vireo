@@ -63,6 +63,26 @@ void Path::cubicTo(Point control1, Point control2, Point end)
     m_current = end;
 }
 
+Path Path::roundedRect(float x, float y, float w, float h, const std::array<float, 8>& r)
+{
+    Path p;
+    p.moveTo({ x + r[0], y });
+    p.lineTo({ x + w - r[2], y });
+    if (r[2] > 0 && r[3] > 0)
+        p.arcTo(r[2], r[3], 0, false, true, { x + w, y + r[3] });
+    p.lineTo({ x + w, y + h - r[5] });
+    if (r[4] > 0 && r[5] > 0)
+        p.arcTo(r[4], r[5], 0, false, true, { x + w - r[4], y + h });
+    p.lineTo({ x + r[6], y + h });
+    if (r[6] > 0 && r[7] > 0)
+        p.arcTo(r[6], r[7], 0, false, true, { x, y + h - r[7] });
+    p.lineTo({ x, y + r[1] });
+    if (r[0] > 0 && r[1] > 0)
+        p.arcTo(r[0], r[1], 0, false, true, { x + r[0], y });
+    p.close();
+    return p;
+}
+
 void Path::close()
 {
     if (m_contours.empty())

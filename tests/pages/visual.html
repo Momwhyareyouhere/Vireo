@@ -1,0 +1,20 @@
+<!doctype html>
+<title>Visual CSS</title>
+<style>
+  body { font-family: sans-serif; margin: 24px; background: #f4f5f7 }
+  .row { display: flex; gap: 24px; margin-bottom: 28px; align-items: center }
+  .card { width: 180px; height: 110px; background: white; border-radius: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.18); padding: 12px }
+  .pill { background: #2f6f4f; color: white; padding: 6px 16px; border-radius: 999px }
+  .ring { width: 70px; height: 70px; border: 6px solid #3478f6; border-radius: 50% }
+  .avatar { width: 80px; height: 80px; border-radius: 50%; overflow: hidden }
+  .g1 { width: 220px; height: 90px; border-radius: 8px; background: linear-gradient(to right, #ff7e5f, #feb47b) }
+  .g2 { width: 220px; height: 90px; border-radius: 8px; background-image: linear-gradient(135deg, #667eea 0%, #764ba2 100%) }
+  .g3 { width: 120px; height: 120px; border-radius: 50%; background: radial-gradient(circle at 30% 30%, #fff, #4facfe 60%, #00f2fe) }
+  .g4 { width: 220px; height: 40px; background: repeating-linear-gradient(45deg, #ddd 0 10px, #fff 10px 20px) }
+  .tag::before { content: "#"; color: #3478f6; font-weight: bold }
+  .q::before { content: open-quote } .q::after { content: close-quote }
+</style>
+<div class=row><div class=card><b>Card</b><p>Rounded, with a soft shadow.</p></div><span class=pill>Pill button</span><div class=ring></div>
+  <div class=avatar><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'%3E%3Crect width='80' height='80' fill='%23e8a33d'/%3E%3Ccircle cx='40' cy='32' r='14' fill='white'/%3E%3C/svg%3E"></div></div>
+<div class=row><div class=g1></div><div class=g2></div><div class=g3></div><div class=g4></div></div>
+<p><span class=tag>css</span> &middot; <span class=q>Generated quotes</span></p>

@@ -525,6 +525,24 @@ void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std
             style["align-" + suffix] = parts[0];
             style["justify-" + suffix] = parts.size() > 1 ? parts[1] : parts[0];
         }
+    } else if (name == "border-radius") {
+        // "a [b [c [d]]] [/ e [f [g [h]]]]" -> four corners, each "x [y]"
+        std::string v = value;
+        size_t slash = v.find('/');
+        auto horizontal = splitValue(v.substr(0, slash));
+        auto vertical = slash == std::string::npos ? horizontal : splitValue(v.substr(slash + 1));
+        auto corner = [](const std::vector<std::string>& l, int i) -> std::string {
+            if (l.empty())
+                return "0";
+            // CSS order: top-left, top-right, bottom-right, bottom-left
+            static const int map[4][4] = { { 0, 0, 0, 0 }, { 0, 1, 0, 1 }, { 0, 1, 2, 1 }, { 0, 1, 2, 3 } };
+            return l[static_cast<size_t>(map[std::min<size_t>(l.size(), 4) - 1][i])];
+        };
+        static const char* corners[] = { "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius" };
+        for (int i = 0; i < 4; ++i) {
+            std::string h = corner(horizontal, i), vv = corner(vertical, i);
+            style[corners[i]] = h == vv ? h : h + " " + vv;
+        }
     } else if (name == "inset") {
         auto v = splitValue(value);
         if (!v.empty() && v.size() <= 4) {

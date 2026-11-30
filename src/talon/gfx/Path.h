@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <vector>
 
 #include "talon/gfx/Canvas.h"
@@ -35,6 +36,10 @@ public:
     // SVG elliptical arc to `end`.
     void arcTo(float rx, float ry, float rotationDegrees, bool largeArc, bool sweep, Point end);
     void close();
+
+    // A rectangle with rounded corners. radii: top-left x, y, top-right x, y,
+    // bottom-right x, y, bottom-left x, y.
+    static Path roundedRect(float x, float y, float width, float height, const std::array<float, 8>& radii);
 
     Point current() const { return m_current; }
     bool empty() const { return m_contours.empty(); }

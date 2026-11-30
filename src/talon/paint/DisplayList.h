@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
@@ -14,7 +15,10 @@ namespace talon::paint {
 struct DisplayItem {
     // PushClip/PopClip bracket the items an overflow: hidden box clips.
     // Line goes from (x, y) to (x2, y2), `width` thick.
-    enum class Kind { Rect, Text, Disc, Circle, Image, PushClip, PopClip, Line };
+    // RoundRect: a filled rect with corner `radii`. RoundBorder: the ring
+    // between that and the inner rect (inner*, innerRadii). Shadow: a
+    // rounded rect blurred by `blur`.
+    enum class Kind { Rect, Text, Disc, Circle, Image, PushClip, PopClip, Line, RoundRect, RoundBorder, Shadow };
 
     Kind kind = Kind::Rect;
     float x = 0, y = 0, width = 0, height = 0; // Disc/Circle: center (x, y), radius = width, stroke = height
@@ -32,6 +36,20 @@ struct DisplayItem {
     float tileWidth = 0, tileHeight = 0;
     bool repeatX = false, repeatY = false;
     float clipX = 0, clipY = 0, clipWidth = 0, clipHeight = 0;
+
+    // Rounded shapes: radii are top-left x, y, top-right x, y, bottom-right
+    // x, y, bottom-left x, y.
+    std::array<float, 8> radii {};
+    std::array<float, 8> innerRadii {};
+    float innerX = 0, innerY = 0, innerWidth = 0, innerHeight = 0;
+    float blur = 0;
+    // Image: rounded off to the rect mask* with `radii` (img border-radius,
+    // or a rounded overflow: hidden box around it).
+    bool rounded = false;
+    float maskX = 0, maskY = 0, maskWidth = 0, maskHeight = 0;
+    // Shadow: the blurred mask, computed once and kept.
+    mutable std::shared_ptr<const std::vector<uint8_t>> shadowMask;
+    mutable int shadowWidth = 0, shadowHeight = 0, shadowPad = 0;
 };
 
 // Everything needed to draw a page, in painting order. Built once per
