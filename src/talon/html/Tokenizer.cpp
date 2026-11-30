@@ -3,7 +3,11 @@
 #include <cstdint>
 #include <unordered_map>
 
+#include "talon/text/Encoding.h"
+
 namespace talon::html {
+
+using text::appendUtf8;
 
 namespace {
 
@@ -22,25 +26,6 @@ Token characterToken(std::string text)
 }
 
 Token endOfFileToken() { return Token {}; }
-
-void appendUtf8(std::string& out, uint32_t cp)
-{
-    if (cp < 0x80) {
-        out += static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        out += static_cast<char>(0xC0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xE0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    }
-}
 
 // A small subset of the ~2200 named references in the spec: the ones that
 // show up on real pages. The full table can be generated later.

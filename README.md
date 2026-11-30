@@ -9,24 +9,31 @@ No Chromium, no WebKit, no Gecko.
 src/talon/     the engine (no UI, no platform code)
   dom/         DOM tree: Document, Element, Text, Comment
   html/        HTML tokenizer + tree builder
+  net/         URL parser, TCP/TLS connections, HTTP/1.1 client, loader
+  text/        character encodings (UTF-8, windows-1252)
 src/vireo/     the browser application
 tests/         engine tests and sample pages
 ```
 
 ## Build
 
+Needs a C++23 compiler, CMake, OpenSSL and zlib (`pacman -S cmake openssl zlib`).
+
 ```sh
 cmake -B build -G Ninja
 cmake --build build
 ctest --test-dir build        # run tests
-./build/vireo tests/pages/hello.html
-./build/vireo --time --quiet some-big-page.html
+./build/vireo example.com                     # load a page, print its DOM tree
+./build/vireo --headers --time https://en.wikipedia.org/wiki/Kestrel
+./build/vireo --source example.com            # print the page source
+./build/vireo tests/pages/hello.html          # local files work too
 ```
 
 ## Roadmap
 
 1. **HTML → DOM** ✅ tokenizer, entities, implied tags, raw text, error recovery
-2. **Networking**: URL parser, HTTP/1.1 client, HTTPS (OpenSSL), redirects, cache
+2. **Networking** ✅ URL parser, HTTP/1.1 client, HTTPS with certificate checks
+   (OpenSSL), redirects, chunked bodies, gzip/deflate, charset detection
 3. **CSS**: parser, selectors, cascade & inheritance → styled tree
 4. **Layout**: block and inline formatting, text shaping (HarfBuzz + FreeType)
 5. **Paint + window**: draw to a window (SDL3), scrolling, clicking links
@@ -34,8 +41,11 @@ ctest --test-dir build        # run tests
 7. **Speed & polish**: images, forms, caching, profiling
 8. **JavaScript**: much later
 
-### Known gaps in the HTML parser
+### Known gaps
 
-Table/select insertion modes (no implied `<tbody>`), the adoption agency algorithm
+Networking: no connection reuse (keep-alive), HTTP/2, cookies, caching, proxies,
+Brotli, or data: URLs yet. Encodings beyond UTF-8 and windows-1252.
+
+HTML parser: table/select insertion modes (no implied `<tbody>`), the adoption agency algorithm
 for misnested formatting tags, foster parenting, SVG/MathML, `<template>`, and the
 full named character reference table.

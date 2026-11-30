@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(Vireo VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -15,12 +15,21 @@ set(VIREO_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conv
 # ---------------------------------------------------------------------------
 # Talon: the browser engine (no UI, no platform code)
 # ---------------------------------------------------------------------------
+find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
+
 add_library(talon STATIC
     src/talon/dom/Node.cpp
     src/talon/html/Tokenizer.cpp
     src/talon/html/Parser.cpp
+    src/talon/net/URL.cpp
+    src/talon/net/Connection.cpp
+    src/talon/net/Http.cpp
+    src/talon/net/Loader.cpp
+    src/talon/text/Encoding.cpp
 )
 target_include_directories(talon PUBLIC src)
+target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 target_compile_options(talon PRIVATE ${VIREO_WARNINGS})
 
 # ---------------------------------------------------------------------------
@@ -34,6 +43,8 @@ target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-add_executable(talon_tests tests/html_parser_tests.cpp)
-target_link_libraries(talon_tests PRIVATE talon)
-add_test(NAME html_parser COMMAND talon_tests)
+foreach(name html_parser url http encoding)
+    add_executable(${name}_tests tests/${name}_tests.cpp)
+    target_link_libraries(${name}_tests PRIVATE talon)
+    add_test(NAME ${name} COMMAND ${name}_tests)
+endforeach()
