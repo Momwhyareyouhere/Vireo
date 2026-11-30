@@ -241,7 +241,7 @@ int main()
     expectEqual("img css size wins", borderBoxOf("<img id=i width=40 height=30 style='width:10px;height:5px'>", reset, "i"), "0,9 10x5");
     expectEqual("block img", borderBoxOf("<img id=i width=40 height=30 style='display:block'>", reset, "i"), "0,0 40x30");
     expectEqual("table cells side by side",
-                borderBoxOf("<table><tr><td>aa</td><td id=c>bb</td></tr></table>", "body{margin:0} td{padding:0}", "c"), "16,0 16x20");
+                borderBoxOf("<table><tr><td>aa</td><td id=c>bb</td></tr></table>", "body{margin:0} td{padding:0}", "c"), "20,2 16x20"); // 2px border-spacing
 
     // --- Flexbox ---
     const char* flexReset = "body{margin:0}";
@@ -417,6 +417,38 @@ int main()
                 borderBoxOf("<div class=g style=\"grid-template: 'a b' 25px 'c c' / 50px 1fr\"><div id=c style='grid-area:c'></div><div style='grid-area:a'></div></div>", gridReset, "c"), "0,25 800x10");
     expectEqual("inline-grid shrinks to its columns",
                 borderBoxOf("<p><span id=g style='display:inline-grid;grid-template-columns:50px 50px'><span>a</span><span>b</span></span></p>", "body,p{margin:0}", "g"), "0,0 100x20");
+
+    // --- Tables ---
+    const char* tableReset = "body{margin:0} td,th{padding:0}";
+    const char* basic = "<table><tr><td>aa</td><td id=b>bbbb</td></tr><tr><td id=c>c</td><td>d</td></tr></table>";
+    expectEqual("cells line up in columns", borderBoxOf(basic, tableReset, "b"), "20,2 32x20");
+    expectEqual("columns are shared by all rows", borderBoxOf(basic, tableReset, "c"), "2,24 16x20");
+    expectEqual("table shrinks to its columns",
+                borderBoxOf("<table id=t><tr><td>aa</td><td>bbbb</td></tr></table>", tableReset, "t"), "0,0 54x24");
+    const char* collapse = "body{margin:0} td,th{padding:0} table{border-collapse:collapse}";
+    expectEqual("border-collapse: no spacing", borderBoxOf(basic, collapse, "b"), "16,0 32x20");
+    expectEqual("width: 100% shares the extra by content",
+                borderBoxOf("<table style='width:100%'><tr><td>aa</td><td id=b>bbbb</td></tr></table>", collapse, "b"), "266,0 533x20");
+    expectEqual("colspan",
+                borderBoxOf("<table><tr><td>aa</td><td>bbbb</td></tr><tr><td id=x colspan=2>c</td></tr></table>", collapse, "x"), "0,20 48x20");
+    expectEqual("rowspan",
+                borderBoxOf("<table><tr><td id=x rowspan=2>a</td><td>b</td></tr><tr><td>c</td></tr></table>", collapse, "x"), "0,0 8x40");
+    expectEqual("vertical-align: middle by default",
+                borderBoxOf("<table><tr><td style='height:60px'>a</td><td><span id=s style='display:inline-block'>x</span></td></tr></table>", collapse, "s"), "8,17 8x20"); // line is 25.2px: (60 - 25.2) / 2
+    expectEqual("vertical-align: top",
+                borderBoxOf("<table><tr><td style='height:60px'>a</td><td style='vertical-align:top'><span id=s style='display:inline-block'>x</span></td></tr></table>", collapse, "s"), "8,0 8x20");
+    expectEqual("cellpadding attribute",
+                borderBoxOf("<table cellpadding=5 style='border-collapse:collapse'><tr><td id=a>x</td></tr></table>", "body{margin:0}", "a"), "0,0 18x30");
+    expectEqual("width attribute", borderBoxOf("<table id=t width=200><tr><td>x</td></tr></table>", collapse, "t"), "0,0 200x20");
+    expectEqual("align=center", borderBoxOf("<table id=t width=200 align=center><tr><td>x</td></tr></table>", collapse, "t"), "300,0 200x20");
+    expectEqual("never narrower than the longest word",
+                borderBoxOf("<div style='width:50px'><table id=t><tr><td>aaaaaaaaaa</td></tr></table></div>", collapse, "t"), "0,0 80x20");
+    expectEqual("<center> centers a table",
+                borderBoxOf("<center><table id=t width=200><tr><td>x</td></tr></table></center>", collapse, "t"), "300,0 200x20");
+    expectEqual("caption on top",
+                borderBoxOf("<table><caption>cap</caption><tr><td id=a>x</td></tr></table>", collapse, "a"), "0,20 8x20");
+    expectEqual("thead and tbody rows",
+                borderBoxOf("<table><thead><tr><th>h</th></tr></thead><tbody><tr><td id=a>x</td></tr></tbody></table>", collapse, "a"), "0,20 8x20");
 
     return test::summary("layout");
 }

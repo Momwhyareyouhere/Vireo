@@ -181,6 +181,9 @@ int main()
     expectEqual("range media: width <=", styleOf(plain, "@media (width <= 1011.98px){p{color:red}}", "p", "color"), "black");
     expectEqual("range media: between", styleOf(plain, "@media (1000px < width <= 1300px){p{color:red}}", "p", "color"), "red");
     expectEqual("range media: reversed", styleOf(plain, "@media (2000px <= width){p{color:red}}", "p", "color"), "black");
+    expectEqual("media: calc() in a query", styleOf(plain, "@media all and (max-width:calc(640px - 1px)){p{color:red}}", "p", "color"), "black");
+    expectEqual("media: calc() that matches", styleOf(plain, "@media (min-width:calc(100px + 1em)){p{color:red}}", "p", "color"), "red");
+    expectEqual("media: unreadable size doesn't match", styleOf(plain, "@media (max-width: foo){p{color:red}}", "p", "color"), "black");
     expectEqual("media: em units", styleOf(plain, "@media (min-width: 64em){p{color:red}}", "p", "color"), "red");
     expectEqual("media: not", styleOf(plain, "@media not all and (max-width: 600px){p{color:red}}", "p", "color"), "red");
     expectEqual("media: dark scheme skipped", styleOf(plain, "@media (prefers-color-scheme: dark){p{color:red}}", "p", "color"), "black");
@@ -199,6 +202,10 @@ int main()
                 styleOf(plain, std::string(fade) + " p { opacity: 0; animation-name: fadeIn; animation-fill-mode: forwards }", "p", "opacity"), "1");
     expectEqual("reduced motion applies", styleOf(plain, "@media (prefers-reduced-motion: reduce){p{color:red}}", "p", "color"), "red");
     expectEqual("no-preference skipped", styleOf(plain, "@media (prefers-reduced-motion: no-preference){p{color:red}}", "p", "color"), "black");
+    expectEqual("bgcolor hint", styleOf("<table><tr><td id=c bgcolor=red>x</td></tr></table>", "", "c", "background-color"), "red");
+    expectEqual("CSS beats hints", styleOf("<table><tr><td id=c bgcolor=red>x</td></tr></table>", "td{background-color:blue}", "c", "background-color"), "blue");
+    expectEqual("width hint", styleOf("<table id=t width='85%'></table>", "", "t", "width"), "85%");
+    expectEqual("font color hint", styleOf("<font id=f color=green>x</font>", "", "f", "color"), "green");
     expectEqual("display none hides", styleOf(plain, "span{display:none}", "s", "color"), "<not rendered>");
     expectEqual("head hidden", styleOf("<title id=t>x</title>", "", "t", "display"), "<not rendered>");
     expectEqual("div is block", styleOf("<div id=d></div>", "", "d", "display"), "block");

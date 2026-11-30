@@ -216,6 +216,13 @@ int main()
         expectEqual("fixed link clickable while scrolled", link ? link->serialize() : "<none>", "https://test.example/top");
     }
 
+    {
+        auto quirks = pageFrom("<center><table><tr><td>x</td></tr></table></center>", fonts);
+        auto standards = pageFrom("<!DOCTYPE html><p>x", fonts);
+        expect("no doctype: quirks mode", quirks->quirksMode());
+        expect("doctype: standards mode", !standards->quirksMode());
+    }
+
     // --- Page: links and anchors ---
     {
         auto page = pageFrom("<body style='margin:0'><p style='margin:0'>go <a href='/next?x=1'>here</a></p>"

@@ -1,5 +1,7 @@
 #include "talon/css/Stylesheet.h"
 
+#include "talon/css/Length.h"
+
 #include <algorithm>
 #include <charconv>
 
@@ -122,18 +124,14 @@ std::string readIdent(std::string_view text, size_t& pos)
     return out;
 }
 
-// A length in a media query, in px (em and rem are 16px there).
-std::optional<double> mediaLength(std::string_view text)
+// A length in a media query, in px (em and rem are 16px there; calc() works).
+std::optional<double> mediaLength(std::string_view text, int viewportWidth, int viewportHeight)
 {
-    text = trim(text);
-    double value = 0;
-    auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error != std::errc())
-        return std::nullopt;
-    std::string_view unit = trim(std::string_view(end, static_cast<size_t>(text.data() + text.size() - end)));
-    if (unit == "em" || unit == "rem")
-        value *= 16;
-    return value;
+    LengthContext context;
+    context.viewportWidth = static_cast<float>(viewportWidth);
+    context.viewportHeight = static_cast<float>(viewportHeight);
+    auto px = resolveLength(trim(text), context);
+    return px ? std::optional<double>(*px) : std::nullopt;
 }
 
 bool compare(double a, std::string_view op, double b)
@@ -178,10 +176,12 @@ bool mediaFeatureApplies(std::string_view feature, int viewportWidth, int viewpo
         for (size_t i = 0; i < ops.size(); ++i) {
             auto leftSize = sizeOf(terms[i]);
             auto rightSize = sizeOf(terms[i + 1]);
-            std::optional<double> a = leftSize ? leftSize : mediaLength(terms[i]);
-            std::optional<double> b = rightSize ? rightSize : mediaLength(terms[i + 1]);
-            if (!a || !b)
+            std::optional<double> a = leftSize ? leftSize : mediaLength(terms[i], viewportWidth, viewportHeight);
+            std::optional<double> b = rightSize ? rightSize : mediaLength(terms[i + 1], viewportWidth, viewportHeight);
+            if (!leftSize && !rightSize)
                 return true; // a feature we don't evaluate (e.g. aspect-ratio)
+            if (!a || !b)
+                return false; // a size we can't read: safer not to apply the rule
             if (!compare(*a, ops[i], *b))
                 return false;
         }
@@ -194,9 +194,12 @@ bool mediaFeatureApplies(std::string_view feature, int viewportWidth, int viewpo
     for (std::string_view prefix : { "min-", "max-" }) {
         if (name.starts_with(prefix)) {
             auto size = sizeOf(name.substr(4));
-            auto limit = mediaLength(value);
-            if (size && limit)
-                return prefix == "min-" ? *size >= *limit : *size <= *limit;
+            if (!size)
+                continue;
+            auto limit = mediaLength(value, viewportWidth, viewportHeight);
+            if (!limit)
+                return false; // a size we can't read: safer not to apply the rule
+            return prefix == "min-" ? *size >= *limit : *size <= *limit;
         }
     }
     if (name == "prefers-color-scheme")

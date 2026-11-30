@@ -312,6 +312,21 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
 
     start = Clock::now();
     m_resolver = std::make_unique<css::StyleResolver>();
+
+    // No <!DOCTYPE html>: browsers use "quirks mode", where (among other
+    // old behaviors) tables don't inherit text alignment and fonts.
+    bool standards = false;
+    for (const auto& child : m_document->children()) {
+        if (child->type() == dom::NodeType::DocumentType)
+            standards = static_cast<const dom::DocumentType&>(*child).name() == "html";
+    }
+    m_quirksMode = !standards;
+    if (m_quirksMode) {
+        m_resolver->addStylesheet(css::parseStylesheet(
+                                      "table { white-space: normal; line-height: normal; font-weight: normal; font-size: medium;"
+                                      " font-variant: normal; font-style: normal; text-align: start }"),
+                                  css::Origin::UserAgent);
+    }
     loadStylesheets(subresources != Subresources::None, options);
     m_timings.stylesheets = millisecondsSince(start);
 

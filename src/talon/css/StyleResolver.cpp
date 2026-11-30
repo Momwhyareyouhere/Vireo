@@ -706,6 +706,107 @@ std::string substituteVariables(std::string_view value, const PropertyMap* varia
 
 } // namespace
 
+namespace {
+
+// "50" -> "50px", "50%" -> "50%", junk -> nullopt
+std::optional<std::string> htmlLength(const std::string* value)
+{
+    if (!value)
+        return std::nullopt;
+    std::string v = *value;
+    v.erase(0, v.find_first_not_of(" \t"));
+    size_t digits = v.find_first_not_of("0123456789.");
+    if (digits == 0 || v.empty())
+        return std::nullopt;
+    if (digits != std::string::npos && v[digits] == '%')
+        return v.substr(0, digits + 1);
+    return v.substr(0, digits) + "px";
+}
+
+const Element* ancestorTable(const Element& element)
+{
+    for (const dom::Node* n = element.parent(); n; n = n->parent()) {
+        if (n->isElement() && static_cast<const Element*>(n)->tagName() == "table")
+            return static_cast<const Element*>(n);
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// Old HTML attributes that browsers map to CSS ("presentational hints"):
+// they lose to any real CSS rule.
+std::vector<Declaration> presentationalHints(const Element& e)
+{
+    std::vector<Declaration> hints;
+    auto add = [&](std::string property, std::string value) { hints.push_back({ std::move(property), std::move(value), false }); };
+    const std::string& tag = e.tagName();
+    bool isCell = tag == "td" || tag == "th";
+
+    if (tag == "table" || isCell || tag == "col" || tag == "hr" || tag == "iframe") {
+        if (auto w = htmlLength(e.getAttribute("width")))
+            add("width", *w);
+    }
+    if (tag == "table" || isCell || tag == "tr") {
+        if (auto h = htmlLength(e.getAttribute("height")))
+            add("height", *h);
+    }
+    if (const std::string* bg = e.getAttribute("bgcolor"))
+        add("background-color", *bg);
+    if (const std::string* align = e.getAttribute("align")) {
+        std::string a = *align;
+        for (char& c : a)
+            c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        if (tag == "table") {
+            if (a == "center") {
+                add("margin-left", "auto");
+                add("margin-right", "auto");
+            } else if (a == "left" || a == "right") {
+                add("float", a);
+            }
+        } else if (isCell || tag == "tr" || tag == "div" || tag == "p" || tag.starts_with("h")) {
+            add("text-align", a == "middle" ? "center" : a);
+        }
+    }
+    if (const std::string* valign = e.getAttribute("valign"))
+        add("vertical-align", *valign);
+    if (tag == "table") {
+        if (auto spacing = htmlLength(e.getAttribute("cellspacing")))
+            add("border-spacing", *spacing);
+        if (auto border = htmlLength(e.getAttribute("border")); border && *border != "0px")
+            add("border", *border + " outset gray");
+    }
+    if (isCell) {
+        if (const Element* table = ancestorTable(e)) {
+            if (auto padding = htmlLength(table->getAttribute("cellpadding")))
+                add("padding", *padding);
+            if (auto border = htmlLength(table->getAttribute("border")); border && *border != "0px")
+                add("border", "1px inset gray");
+        }
+        if (e.hasAttribute("nowrap"))
+            add("white-space", "nowrap");
+    }
+    if (tag == "font") {
+        if (const std::string* color = e.getAttribute("color"))
+            add("color", *color);
+        if (const std::string* face = e.getAttribute("face"))
+            add("font-family", *face);
+        if (const std::string* size = e.getAttribute("size")) {
+            static const char* sizes[] = { "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large" };
+            int n = 3;
+            std::from_chars(size->data() + (size->starts_with('+') ? 1 : 0), size->data() + size->size(), n);
+            if (size->starts_with('+') || size->starts_with('-'))
+                n = 3 + (size->starts_with('-') ? -std::abs(n) : n);
+            add("font-size", sizes[std::clamp(n, 1, 7) - 1]);
+        }
+    }
+    if (tag == "body") {
+        if (const std::string* text = e.getAttribute("text"))
+            add("color", *text);
+    }
+    return hints;
+}
+
 bool matches(const Selector& selector, const Element& element)
 {
     return !selector.compounds.empty() && matchesFrom(selector, selector.compounds.size() - 1, element);
@@ -800,6 +901,11 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
             lookup(m_byAttribute, attribute.name);
     }
     consider(m_universal);
+
+    // Presentational hints: author level, but below every real rule.
+    std::vector<Declaration> hints = presentationalHints(element);
+    for (const Declaration& d : hints)
+        found.push_back({ &d, 1, 0, 0 });
 
     std::vector<Declaration> inlineDeclarations;
     if (const std::string* inlineStyle = element.getAttribute("style")) {
@@ -948,7 +1054,9 @@ table { display: table; border-spacing: 2px; border-collapse: separate; text-ind
 caption { display: table-caption; text-align: center }
 thead { display: table-header-group } tbody { display: table-row-group } tfoot { display: table-footer-group }
 tr { display: table-row } col { display: table-column } colgroup { display: table-column-group }
-td, th { display: table-cell; padding: 1px } th { font-weight: bold; text-align: center }
+td, th { display: table-cell; padding: 1px; vertical-align: inherit } th { font-weight: bold; text-align: center }
+thead, tbody, tfoot, tr { vertical-align: middle }
+table { box-sizing: border-box }
 button, input, select, textarea, img, video, iframe { display: inline-block }
 
 html { color: black; font-family: serif; font-size: medium; line-height: normal }
@@ -978,7 +1086,7 @@ u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 small { font-size: smaller } big { font-size: larger }
 sub { vertical-align: sub; font-size: smaller } sup { vertical-align: super; font-size: smaller }
-center { text-align: center }
+center { text-align: -webkit-center }
 mark { background-color: yellow; color: black }
 )CSS";
 }

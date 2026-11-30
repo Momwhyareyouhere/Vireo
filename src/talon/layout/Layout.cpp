@@ -8,6 +8,7 @@
 #include <format>
 #include <limits>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <unordered_map>
@@ -150,6 +151,20 @@ bool isGridContainer(const ComputedStyle& style)
     return display == "grid" || display == "inline-grid";
 }
 
+bool isTableBox(const ComputedStyle& style)
+{
+    const std::string& display = prop(style, "display");
+    return display == "table" || display == "inline-table";
+}
+
+// Tables, row groups and rows: every child is its own box.
+bool isTableStructure(const ComputedStyle& style)
+{
+    const std::string& d = prop(style, "display");
+    return d == "table" || d == "inline-table" || d == "table-row-group" || d == "table-header-group"
+        || d == "table-footer-group" || d == "table-row";
+}
+
 bool isOutOfFlow(const ComputedStyle& style)
 {
     const std::string& position = prop(style, "position");
@@ -284,7 +299,7 @@ std::unique_ptr<LayoutBox> makeBox(const StyledNode& node, bool atomic)
     box->fixed = prop(node.style, "position") == "fixed";
     if (box->replaced) {
         // no children
-    } else if (isFlexContainer(node.style) || isGridContainer(node.style)) {
+    } else if (isFlexContainer(node.style) || isGridContainer(node.style) || isTableStructure(node.style)) {
         appendFlexChildren(*box, node); // every child is an item
     } else {
         appendChildren(*box, node);
@@ -529,6 +544,7 @@ struct BlockConstraints {
     bool root = false;                       // the root element
     FloatContext* floats = nullptr;          // the enclosing block formatting context
     PositionedContext* positioned = nullptr; // the nearest positioned ancestor's pending boxes
+    bool centered = false;                   // parent has text-align: -webkit-center (<center>)
 };
 
 void layoutBlock(LayoutBox& box, float containingX, float borderTop, float containingWidth, const Context& ctx, const BlockConstraints& constraints);
@@ -811,6 +827,7 @@ void layoutInline(LayoutBox& run, const Context& ctx, const FloatContext* floats
 }
 
 float gridIntrinsicWidth(LayoutBox& box, const Context& ctx);
+float tableIntrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum);
 
 // Intrinsic widths: max-content (no wrapping) and min-content (every
 // possible line break taken, i.e. the longest word).
@@ -836,6 +853,8 @@ float intrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum, bool useO
 
     if (!box.anonymous && isGridContainer(*box.style))
         return gridIntrinsicWidth(box, ctx);
+    if (!box.anonymous && isTableBox(*box.style))
+        return tableIntrinsicWidth(box, ctx, minimum);
 
     float widest = 0, total = 0;
     for (auto& child : box.children) {
@@ -869,6 +888,11 @@ float intrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum, bool useO
 float maxContentWidth(LayoutBox& box, const Context& ctx) { return intrinsicWidth(box, ctx, false); }
 float minContentWidth(LayoutBox& box, const Context& ctx) { return intrinsicWidth(box, ctx, true); }
 
+class TableLayout;
+std::unique_ptr<TableLayout> makeTableLayout(LayoutBox& box, const Context& ctx);
+float tablePreferredWidth(TableLayout& table, float available, std::optional<float> specified);
+float layoutTable(TableLayout& table, float width, PositionedContext* positioned);
+
 // ---------------------------------------------------------------------------
 // Block layout
 // ---------------------------------------------------------------------------
@@ -891,7 +915,7 @@ bool establishesFormattingContext(const LayoutBox& box, const BlockConstraints& 
     }
     const std::string& display = prop(s, "display");
     return display == "flow-root" || display == "flex" || display == "inline-flex" || display == "inline-block"
-        || display == "table-cell" || display == "grid" || display == "inline-grid";
+        || display == "table-cell" || display == "grid" || display == "inline-grid" || display == "table" || display == "inline-table";
 }
 
 float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> definiteHeight, PositionedContext* positioned);
@@ -917,6 +941,16 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
     if (box.replaced)
         intrinsic = intrinsicSize(box, containingWidth, ctx);
 
+    // Tables size themselves from their columns.
+    std::unique_ptr<TableLayout> table;
+    if (!box.anonymous && !box.replaced && isTableBox(s)) {
+        table = makeTableLayout(box, ctx);
+        if (!constraints.width) {
+            float available = containingWidth - box.margin.left - box.margin.right - extrasX;
+            specified = tablePreferredWidth(*table, available, specified);
+        }
+    }
+
     float width;
     if (constraints.width)
         width = *constraints.width;
@@ -940,6 +974,9 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
     // margin: auto centers boxes that are narrower than their container.
     bool autoLeft = !box.anonymous && prop(s, "margin-left") == "auto";
     bool autoRight = !box.anonymous && prop(s, "margin-right") == "auto";
+    // <center> (text-align: -webkit-center) centers narrower blocks too.
+    if (constraints.centered && !autoLeft && !autoRight && !box.anonymous)
+        autoLeft = autoRight = true;
     if ((autoLeft || autoRight) && !box.atomic && !constraints.width && !constraints.shrinkToFit && std::isfinite(containingWidth)) {
         float remaining = containingWidth - width - extrasX - (autoLeft ? 0 : box.margin.left) - (autoRight ? 0 : box.margin.right);
         remaining = std::max(0.f, remaining);
@@ -972,6 +1009,8 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
         // max-width: 100% (or a flex item) shrank the image: keep its shape.
         if (intrinsic->autoHeight && intrinsic->ratio && *intrinsic->ratio > 0 && width != intrinsic->width)
             contentHeight = width / *intrinsic->ratio;
+    } else if (table) {
+        contentHeight = layoutTable(*table, width, positioned);
     } else if (!box.anonymous && (isFlexContainer(s) || isGridContainer(s))) {
         std::optional<float> definite = constraints.height;
         if (!definite) {
@@ -1019,6 +1058,8 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
             BlockConstraints childConstraints;
             childConstraints.floats = floats;
             childConstraints.positioned = positioned;
+            const std::string& textAlign = prop(s, "text-align");
+            childConstraints.centered = textAlign == "-webkit-center" || textAlign == "-moz-center";
             float childX = box.content.x, childWidth = width;
             // A new formatting context sits beside floats instead of under them.
             if (!floats->floats.empty() && establishesFormattingContext(*child, childConstraints)) {
@@ -2272,6 +2313,356 @@ float gridIntrinsicWidth(LayoutBox& box, const Context& ctx)
     GridLayout grid(box, ctx, nullptr);
     grid.placeAndSizeColumns(kInfinity);
     return grid.totalColumnWidth();
+}
+
+// ---------------------------------------------------------------------------
+// Tables (the "automatic table layout" algorithm, simplified)
+// ---------------------------------------------------------------------------
+
+class TableLayout {
+public:
+    TableLayout(LayoutBox& table, const Context& ctx, PositionedContext* positioned)
+        : m_table(table), m_ctx(ctx), m_positioned(positioned)
+    {
+        const ComputedStyle& s = *table.style;
+        if (prop(s, "border-collapse") != "collapse") {
+            std::istringstream spacing { prop(s, "border-spacing") };
+            std::string h, v;
+            spacing >> h >> v;
+            float fs = fontSizeOf(s);
+            m_spacingX = std::max(0.f, resolveLength(h, fs, std::nullopt, ctx.viewport).value_or(0));
+            m_spacingY = v.empty() ? m_spacingX : std::max(0.f, resolveLength(v, fs, std::nullopt, ctx.viewport).value_or(0));
+        }
+        collect();
+        measure();
+    }
+
+    // The table's content width when its width is auto (shrink-to-fit,
+    // like a float) or given.
+    float preferredWidth(float available, std::optional<float> specified) const
+    {
+        float minimum = sum(m_columnMin) + spacingTotal();
+        float maximum = sum(m_columnMax) + spacingTotal();
+        if (specified)
+            return std::max(*specified, minimum);
+        return std::max(minimum, std::min(maximum, available));
+    }
+
+    float intrinsicWidth(bool minimum) const
+    {
+        return (minimum ? sum(m_columnMin) : sum(m_columnMax)) + spacingTotal();
+    }
+
+    void setPositioned(PositionedContext* positioned) { m_positioned = positioned; }
+
+    // Lays out captions, rows and cells; returns the content height.
+    float layout(float width)
+    {
+        if (m_positioned) {
+            for (LayoutBox* b : m_outOfFlow)
+                (b->fixed && m_ctx.fixedRoot ? m_ctx.fixedRoot : m_positioned)->add(b, m_table.content.x, m_table.content.y);
+        }
+        std::vector<float> columns = columnWidths(width);
+        float x0 = m_table.content.x, y = m_table.content.y;
+
+        for (LayoutBox* caption : m_captions) {
+            resolveEdges(*caption, width, m_ctx);
+            BlockConstraints constraints;
+            constraints.positioned = m_positioned;
+            layoutBlock(*caption, x0, y + caption->margin.top, width, m_ctx, constraints);
+            y = caption->marginBox().bottom();
+        }
+
+        std::vector<float> columnX;
+        float x = x0 + m_spacingX;
+        for (float w : columns) {
+            columnX.push_back(x);
+            x += w + m_spacingX;
+        }
+        columnX.push_back(x);
+        auto spanWidth = [&](const Cell& c) {
+            return columnX[static_cast<size_t>(c.column + c.columnSpan)] - columnX[static_cast<size_t>(c.column)] - m_spacingX;
+        };
+
+        // Lay cells out at their width; rows are as tall as their tallest cell.
+        std::vector<float> rowHeight(m_rows.size(), 0);
+        for (size_t r = 0; r < m_rows.size(); ++r) {
+            if (LayoutBox* row = m_rows[r].box; row && !row->anonymous) {
+                if (auto h = resolveLength(prop(*row->style, "height"), fontSizeOf(*row->style), std::nullopt, m_ctx.viewport))
+                    rowHeight[r] = *h;
+            }
+        }
+        for (Cell& cell : m_cells) {
+            layoutCell(cell, spanWidth(cell), std::nullopt);
+            cell.naturalHeight = cell.box->content.height;
+            if (cell.rowSpan == 1)
+                rowHeight[static_cast<size_t>(cell.row)] = std::max(rowHeight[static_cast<size_t>(cell.row)], cell.box->marginBox().height);
+        }
+        for (Cell& cell : m_cells) {
+            if (cell.rowSpan < 2)
+                continue;
+            size_t last = static_cast<size_t>(cell.row + cell.rowSpan - 1);
+            float spanned = m_spacingY * static_cast<float>(cell.rowSpan - 1);
+            for (size_t r = static_cast<size_t>(cell.row); r <= last; ++r)
+                spanned += rowHeight[r];
+            float needed = cell.box->marginBox().height;
+            if (needed > spanned)
+                rowHeight[last] += needed - spanned;
+        }
+
+        std::vector<float> rowY;
+        float rowTop = y + m_spacingY;
+        for (float h : rowHeight) {
+            rowY.push_back(rowTop);
+            rowTop += h + m_spacingY;
+        }
+        rowY.push_back(rowTop);
+
+        // Stretch cells to their rows, align their content, move them into place.
+        for (Cell& cell : m_cells) {
+            LayoutBox& c = *cell.box;
+            float height = rowY[static_cast<size_t>(cell.row + cell.rowSpan)] - rowY[static_cast<size_t>(cell.row)] - m_spacingY;
+            float edges = c.margin.top + c.margin.bottom + c.border.top + c.border.bottom + c.padding.top + c.padding.bottom;
+            float contentHeight = std::max(cell.naturalHeight, height - edges);
+            layoutCell(cell, spanWidth(cell), contentHeight);
+
+            std::string align = c.anonymous ? "middle" : prop(*c.style, "vertical-align");
+            float free = contentHeight - cell.naturalHeight;
+            float shift = align == "top" || align == "baseline" || align == "text-top" ? 0 : align == "bottom" ? free : free / 2;
+            if (shift > 0) {
+                for (auto& child : c.children)
+                    translate(*child, 0, shift);
+            }
+            Rect margin = c.marginBox();
+            translate(c, columnX[static_cast<size_t>(cell.column)] - margin.x, rowY[static_cast<size_t>(cell.row)] - margin.y);
+        }
+
+        // Rows and row groups wrap their cells (for their backgrounds).
+        float rowWidth = columnX.back() - columnX.front() - m_spacingX;
+        for (size_t r = 0; r < m_rows.size(); ++r) {
+            if (LayoutBox* row = m_rows[r].box) {
+                row->margin = row->border = row->padding = {};
+                row->content = { columnX.front(), rowY[r], rowWidth, rowHeight[r] };
+            }
+        }
+        for (auto& [group, range] : m_groups) {
+            group->margin = group->border = group->padding = {};
+            group->content = { columnX.front(), rowY[range.first], rowWidth,
+                               rowY[range.second] - rowY[range.first] - m_spacingY };
+        }
+        return rowTop - m_table.content.y;
+    }
+
+private:
+    struct Cell {
+        LayoutBox* box;
+        int row, column, rowSpan, columnSpan;
+        float minWidth = 0, maxWidth = 0, naturalHeight = 0;
+    };
+    struct Row {
+        LayoutBox* box; // null for rows implied by rowspan
+    };
+
+    static float sum(const std::vector<float>& v)
+    {
+        float total = 0;
+        for (float x : v)
+            total += x;
+        return total;
+    }
+
+    float spacingTotal() const { return m_spacingX * static_cast<float>(m_columnMin.size() + 1); }
+
+    static bool isRowGroup(const LayoutBox& b)
+    {
+        const std::string& d = prop(*b.style, "display");
+        return !b.anonymous && (d == "table-row-group" || d == "table-header-group" || d == "table-footer-group");
+    }
+    static bool isRow(const LayoutBox& b) { return !b.anonymous && prop(*b.style, "display") == "table-row"; }
+    static bool isCaption(const LayoutBox& b) { return !b.anonymous && prop(*b.style, "display") == "table-caption"; }
+
+    static int spanAttribute(const LayoutBox& cell, std::string_view name)
+    {
+        const dom::Element* e = cell.element();
+        const std::string* v = e ? e->getAttribute(name) : nullptr;
+        int n = 1;
+        if (v)
+            std::from_chars(v->data(), v->data() + v->size(), n);
+        return std::clamp(n, 1, 1000);
+    }
+
+    void addRow(LayoutBox& row)
+    {
+        int r = static_cast<int>(m_rows.size());
+        m_rows.push_back({ &row });
+        int column = 0;
+        for (auto& child : row.children) {
+            if (child->outOfFlow) {
+                m_outOfFlow.push_back(child.get());
+                continue;
+            }
+            while (occupied(r, column))
+                ++column;
+            Cell cell { child.get(), r, column, spanAttribute(*child, "rowspan"), spanAttribute(*child, "colspan") };
+            for (int dr = 0; dr < cell.rowSpan; ++dr) {
+                for (int dc = 0; dc < cell.columnSpan; ++dc)
+                    m_taken.insert({ r + dr, column + dc });
+            }
+            m_cells.push_back(cell);
+            column += cell.columnSpan;
+        }
+    }
+
+    bool occupied(int r, int c) const { return m_taken.contains({ r, c }); }
+
+    void collect()
+    {
+        for (auto& child : m_table.children) {
+            LayoutBox& b = *child;
+            if (b.outOfFlow) {
+                m_outOfFlow.push_back(&b);
+            } else if (isCaption(b)) {
+                m_captions.push_back(&b);
+            } else if (isRowGroup(b)) {
+                size_t first = m_rows.size();
+                for (auto& row : b.children) {
+                    if (!row->outOfFlow)
+                        addRow(*row);
+                }
+                m_groups.push_back({ &b, { first, m_rows.size() } });
+            } else if (isRow(b)) {
+                addRow(b);
+            } else {
+                // Anything else inside a table becomes a one-cell row.
+                int r = static_cast<int>(m_rows.size());
+                m_rows.push_back({ nullptr });
+                m_cells.push_back({ &b, r, 0, 1, 1 });
+            }
+        }
+        // rowspan may reach past the last row: add rows for it, clamp spans.
+        int rows = static_cast<int>(m_rows.size());
+        for (Cell& c : m_cells) {
+            c.rowSpan = std::min(c.rowSpan, std::max(1, rows - c.row));
+            m_columnCount = std::max(m_columnCount, c.column + c.columnSpan);
+        }
+        for (auto& [group, range] : m_groups)
+            range.second = std::max(range.second, range.first);
+    }
+
+    void measure()
+    {
+        m_columnMin.assign(static_cast<size_t>(m_columnCount), 0);
+        m_columnMax.assign(static_cast<size_t>(m_columnCount), 0);
+        for (Cell& cell : m_cells) {
+            LayoutBox& c = *cell.box;
+            resolveEdges(c, 0, m_ctx);
+            float edges = c.margin.left + c.margin.right + c.border.left + c.border.right + c.padding.left + c.padding.right;
+            cell.minWidth = minContentWidth(c, m_ctx) + edges;
+            cell.maxWidth = std::max(cell.minWidth, maxContentWidth(c, m_ctx) + edges);
+            if (!c.anonymous) {
+                // A fixed cell width is what the column wants (and needs).
+                if (auto w = resolveLength(prop(*c.style, "width"), fontSizeOf(*c.style), std::nullopt, m_ctx.viewport)) {
+                    float outer = *w + (prop(*c.style, "box-sizing") == "border-box" ? c.margin.left + c.margin.right : edges);
+                    cell.minWidth = std::max(cell.minWidth, outer);
+                    cell.maxWidth = cell.minWidth;
+                }
+            }
+        }
+        for (const Cell& cell : m_cells) {
+            if (cell.columnSpan != 1)
+                continue;
+            auto i = static_cast<size_t>(cell.column);
+            m_columnMin[i] = std::max(m_columnMin[i], cell.minWidth);
+            m_columnMax[i] = std::max(m_columnMax[i], cell.maxWidth);
+        }
+        // Spanning cells: share any extra they need across their columns.
+        for (const Cell& cell : m_cells) {
+            if (cell.columnSpan < 2)
+                continue;
+            auto first = static_cast<size_t>(cell.column), last = first + static_cast<size_t>(cell.columnSpan);
+            float spacing = m_spacingX * static_cast<float>(cell.columnSpan - 1);
+            float minSum = spacing, maxSum = spacing;
+            for (size_t i = first; i < last; ++i) {
+                minSum += m_columnMin[i];
+                maxSum += m_columnMax[i];
+            }
+            auto n = static_cast<float>(cell.columnSpan);
+            for (size_t i = first; i < last; ++i) {
+                if (cell.minWidth > minSum)
+                    m_columnMin[i] += (cell.minWidth - minSum) / n;
+                if (cell.maxWidth > maxSum)
+                    m_columnMax[i] += (cell.maxWidth - maxSum) / n;
+                m_columnMax[i] = std::max(m_columnMax[i], m_columnMin[i]);
+            }
+        }
+    }
+
+    // Column widths for a given table content width.
+    std::vector<float> columnWidths(float width) const
+    {
+        float available = std::max(0.f, width - spacingTotal());
+        float minSum = sum(m_columnMin), maxSum = sum(m_columnMax);
+        std::vector<float> columns(m_columnMin.size());
+        for (size_t i = 0; i < columns.size(); ++i) {
+            if (available <= minSum) {
+                columns[i] = m_columnMin[i];
+            } else if (available <= maxSum) {
+                // Between min and max: give each column a share of what it wants.
+                float t = maxSum > minSum ? (available - minSum) / (maxSum - minSum) : 0;
+                columns[i] = m_columnMin[i] + (m_columnMax[i] - m_columnMin[i]) * t;
+            } else {
+                // Wider than needed: share the extra in proportion to max widths.
+                float extra = available - maxSum;
+                columns[i] = m_columnMax[i] + (maxSum > 0 ? extra * m_columnMax[i] / maxSum : extra / static_cast<float>(columns.size()));
+            }
+        }
+        return columns;
+    }
+
+    void layoutCell(Cell& cell, float width, std::optional<float> contentHeight)
+    {
+        LayoutBox& c = *cell.box;
+        float edges = c.margin.left + c.margin.right + c.border.left + c.border.right + c.padding.left + c.padding.right;
+        BlockConstraints constraints;
+        constraints.width = std::max(0.f, width - edges);
+        constraints.height = contentHeight;
+        constraints.positioned = m_positioned;
+        layoutBlock(c, 0, c.margin.top, width, m_ctx, constraints);
+    }
+
+    LayoutBox& m_table;
+    const Context& m_ctx;
+    PositionedContext* m_positioned;
+    float m_spacingX = 0, m_spacingY = 0;
+    std::vector<LayoutBox*> m_captions;
+    std::vector<Row> m_rows;
+    std::vector<std::pair<LayoutBox*, std::pair<size_t, size_t>>> m_groups;
+    std::vector<Cell> m_cells;
+    std::vector<LayoutBox*> m_outOfFlow;
+    std::set<std::pair<int, int>> m_taken;
+    int m_columnCount = 0;
+    std::vector<float> m_columnMin, m_columnMax;
+};
+
+std::unique_ptr<TableLayout> makeTableLayout(LayoutBox& box, const Context& ctx)
+{
+    return std::make_unique<TableLayout>(box, ctx, nullptr);
+}
+
+float tablePreferredWidth(TableLayout& table, float available, std::optional<float> specified)
+{
+    return table.preferredWidth(available, specified);
+}
+
+float layoutTable(TableLayout& table, float width, PositionedContext* positioned)
+{
+    table.setPositioned(positioned);
+    return table.layout(width);
+}
+
+float tableIntrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum)
+{
+    return TableLayout(box, ctx, nullptr).intrinsicWidth(minimum);
 }
 
 std::string formatRect(const Rect& r)

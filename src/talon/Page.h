@@ -63,6 +63,7 @@ public:
     const paint::DisplayList& displayList() const { return m_displayList; }
     float contentHeight() const { return m_displayList.height; }
     const Timings& timings() const { return m_timings; }
+    bool quirksMode() const { return m_quirksMode; }
 
     // The link under page point (x, y), if any. `scrollY` is how far the page
     // is scrolled, for position: fixed boxes, which don't move.
@@ -94,6 +95,7 @@ private:
     std::vector<std::string> m_pendingImageUrls;
     paint::DisplayList m_displayList;
     Timings m_timings;
+    bool m_quirksMode = false;
 };
 
 } // namespace talon
