@@ -156,3 +156,7 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
 - **HTML parser**: table/select insertion modes (no implied `<tbody>`), the adoption
   agency algorithm for misnested formatting tags, foster parenting, `<template>`,
   and the full named character reference table.
+
+## License
+
+Vireo is released under the [MIT License](LICENSE).
