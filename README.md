@@ -72,9 +72,13 @@ ctest --test-dir build                        # run tests
     repeat, auto-fill/auto-fit), template areas, grid-template shorthand, line-based
     placement with span and negative lines, auto-placement, track sizing, item
     alignment, gaps; also calc()/min()/max()/clamp() and keyframe end states
-11. **Browser UI**: tabs, config file, find in page
-12. **Speed & polish**: forms, caching, connection reuse, profiling
-13. **JavaScript**: much later
+11. **Tables** ✅ automatic table layout (min/max-content columns, colspan, rowspan,
+    border-spacing, border-collapse spacing, captions, row groups, vertical-align),
+    HTML presentational attributes (width, bgcolor, cellpadding, cellspacing, align,
+    valign, border, font), quirks mode for pages without a doctype, <center>
+12. **Browser UI**: tabs, config file, find in page
+13. **Speed & polish**: forms, caching, connection reuse, profiling
+14. **JavaScript**: much later
 
 ### Known gaps
 
@@ -87,9 +91,9 @@ CSS: :nth-child/:is/:where/:has, @import, calc(), units other than for font-size
 Paint: SVG images, animated GIFs, gradients, partial opacity on images, CSS masks, rounded corners, shadows, z-index.
 
 Layout: sticky positioning (acts as relative), stacking contexts beyond z-index
-order, subgrid, grid-auto-flow: column/dense, real tables, CSS animations,
-web fonts, parent/child
-margin collapsing, list markers, text shaping (HarfBuzz), font fallback for missing glyphs.
+order, subgrid, grid-auto-flow: column/dense, table-layout: fixed, collapsed table
+borders, running CSS animations (only end states), web fonts, parent/child margin
+collapsing, text shaping (HarfBuzz), font fallback for missing glyphs.
 
 HTML parser: table/select insertion modes (no implied `<tbody>`), the adoption agency algorithm
 for misnested formatting tags, foster parenting, SVG/MathML, `<template>`, and the
