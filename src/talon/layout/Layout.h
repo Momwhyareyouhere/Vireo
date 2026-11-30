@@ -1,0 +1,86 @@
+#pragma once
+
+#include <iosfwd>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "talon/css/StyleResolver.h"
+#include "talon/layout/Font.h"
+
+namespace talon::layout {
+
+struct Rect {
+    float x = 0, y = 0, width = 0, height = 0;
+    float right() const { return x + width; }
+    float bottom() const { return y + height; }
+};
+
+struct Edges {
+    float top = 0, right = 0, bottom = 0, left = 0;
+};
+
+class LayoutBox;
+
+// A piece of a line: a run of text in one style, or an atomic inline box.
+struct Fragment {
+    Rect rect;               // text: from ascent to descent; box: its margin box
+    float baseline = 0;      // y of the text baseline
+    std::string text;
+    const css::ComputedStyle* style = nullptr;
+    const Font* font = nullptr;
+    const dom::Node* node = nullptr; // the text node (links, selection, ...)
+    LayoutBox* box = nullptr;        // set for atomic inlines (img, inline-block)
+};
+
+struct LineBox {
+    Rect rect;
+    std::vector<Fragment> fragments;
+};
+
+// Inline content waiting to be broken into lines.
+struct InlineItem {
+    enum class Kind { Text, LineBreak, Atomic };
+    Kind kind = Kind::Text;
+    std::string text;
+    const css::ComputedStyle* style = nullptr;
+    const dom::Node* node = nullptr;
+    std::unique_ptr<LayoutBox> box; // Atomic only
+};
+
+class LayoutBox {
+public:
+    // Block: a block container (div, p, ...) holding block children.
+    // InlineRun: an anonymous block holding inline content, laid out as lines.
+    enum class Kind { Block, InlineRun };
+
+    Kind kind = Kind::Block;
+    const css::StyledNode* styled = nullptr;   // null for InlineRun
+    const css::ComputedStyle* style = nullptr; // InlineRun uses its parent's
+    bool atomic = false;                       // inline-block, table-cell, replaced inline
+    bool replaced = false;                     // img, input, svg, ... (no laid-out children)
+
+    Rect content;
+    Edges margin, border, padding;
+
+    std::vector<std::unique_ptr<LayoutBox>> children; // Block only
+    std::vector<InlineItem> items;                    // InlineRun only
+    std::vector<LineBox> lines;                       // InlineRun only
+
+    Rect paddingBox() const;
+    Rect borderBox() const;
+    Rect marginBox() const;
+    const dom::Element* element() const;
+};
+
+struct Viewport {
+    float width = 1280;
+    float height = 720;
+};
+
+// Builds the box tree for a styled document and lays it out.
+std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts);
+
+void dumpLayoutTree(const LayoutBox& box, std::ostream& out, int depth = 0);
+
+} // namespace talon::layout

@@ -12,6 +12,7 @@
 #include "talon/css/StyleResolver.h"
 #include "talon/dom/Node.h"
 #include "talon/html/Parser.h"
+#include "talon/layout/Layout.h"
 #include "talon/net/Loader.h"
 #include "talon/net/URL.h"
 #include "talon/text/Encoding.h"
@@ -41,6 +42,8 @@ void printUsage(std::ostream& out)
            "  --headers    print the response status and headers (to stderr)\n"
            "  --source     print the page source instead of the DOM tree\n"
            "  --style      print the styled tree (computed CSS) instead of the DOM tree\n"
+           "  --layout     print the layout tree (box positions and lines)\n"
+           "  --width=N    viewport width for layout (default 1280)\n"
            "  --time       print load and parse times (to stderr)\n"
            "  --quiet      don't print the page\n"
            "  --version    print the version and exit\n"
@@ -108,6 +111,8 @@ int main(int argc, char** argv)
     bool showHeaders = false;
     bool showSource = false;
     bool showStyle = false;
+    bool showLayout = false;
+    float viewportWidth = 1280;
     bool showTime = false;
     bool quiet = false;
     std::string target;
@@ -126,6 +131,10 @@ int main(int argc, char** argv)
             showHeaders = true;
         } else if (arg == "--source") {
             showSource = true;
+        } else if (arg == "--layout") {
+            showLayout = true;
+        } else if (arg.starts_with("--width=")) {
+            viewportWidth = std::stof(arg.substr(8));
         } else if (arg == "--style") {
             showStyle = true;
         } else if (arg == "--time") {
@@ -199,7 +208,7 @@ int main(int argc, char** argv)
     // 4. Style
     double cssLoadMs = 0, styleMs = 0;
     std::unique_ptr<talon::css::StyledNode> styled;
-    if (showStyle) {
+    if (showStyle || showLayout) {
         auto cssStart = Clock::now();
         talon::css::StyleResolver resolver;
         collectStylesheets(*document, response.url, resolver);
@@ -209,7 +218,21 @@ int main(int argc, char** argv)
         styleMs = millisecondsSince(styleStart);
     }
 
-    if (!quiet) {
+    // 5. Layout
+    double layoutMs = 0;
+    std::unique_ptr<talon::layout::LayoutBox> layoutTree;
+    if (showLayout && styled) {
+        auto fonts = talon::layout::createSystemFontProvider();
+        auto layoutStart = Clock::now();
+        talon::layout::Viewport viewport;
+        viewport.width = viewportWidth;
+        layoutTree = talon::layout::layoutDocument(*styled, viewport, *fonts);
+        layoutMs = millisecondsSince(layoutStart);
+        if (!quiet)
+            talon::layout::dumpLayoutTree(*layoutTree, std::cout);
+    }
+
+    if (!quiet && !showLayout) {
         if (showStyle && styled)
             talon::css::dumpStyledTree(*styled, std::cout);
         else if (!showStyle)
@@ -219,8 +242,10 @@ int main(int argc, char** argv)
     if (showTime) {
         std::cerr << "loaded " << response.body.size() << " bytes (" << encoding << ") in " << loadMs << " ms, "
                   << "parsed in " << parseMs << " ms";
-        if (showStyle)
+        if (showStyle || showLayout)
             std::cerr << ", stylesheets in " << cssLoadMs << " ms, styled in " << styleMs << " ms";
+        if (showLayout)
+            std::cerr << ", laid out in " << layoutMs << " ms";
         std::cerr << "\n";
     }
     return 0;

@@ -17,6 +17,8 @@ set(VIREO_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conv
 # ---------------------------------------------------------------------------
 find_package(OpenSSL REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(Freetype REQUIRED)
+find_package(Fontconfig REQUIRED)
 
 add_library(talon STATIC
     src/talon/dom/Node.cpp
@@ -29,9 +31,11 @@ add_library(talon STATIC
     src/talon/text/Encoding.cpp
     src/talon/css/Stylesheet.cpp
     src/talon/css/StyleResolver.cpp
+    src/talon/layout/Layout.cpp
+    src/talon/layout/SystemFonts.cpp
 )
 target_include_directories(talon PUBLIC src)
-target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
+target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Freetype::Freetype Fontconfig::Fontconfig)
 target_compile_options(talon PRIVATE ${VIREO_WARNINGS})
 
 # ---------------------------------------------------------------------------
@@ -45,7 +49,7 @@ target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-foreach(name html_parser url http encoding css)
+foreach(name html_parser url http encoding css layout)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)

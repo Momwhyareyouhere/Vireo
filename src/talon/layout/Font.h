@@ -1,0 +1,38 @@
+#pragma once
+
+#include <memory>
+#include <string>
+#include <string_view>
+
+namespace talon::layout {
+
+struct FontDescription {
+    std::string families; // the CSS font-family list, e.g. "Georgia, serif"
+    float size = 16;      // px
+    int weight = 400;     // 100..900
+    bool italic = false;
+};
+
+class Font {
+public:
+    virtual ~Font() = default;
+
+    virtual float measure(std::string_view utf8) const = 0; // advance width in px
+    virtual float ascent() const = 0;                       // above the baseline, px
+    virtual float descent() const = 0;                      // below the baseline, px (positive)
+    virtual float lineSpacing() const = 0;                  // "line-height: normal", px
+    virtual float size() const = 0;
+};
+
+// Finds and caches fonts. Layout only talks to this interface, so tests can
+// use a fake font with predictable metrics.
+class FontProvider {
+public:
+    virtual ~FontProvider() = default;
+    virtual const Font& font(const FontDescription& description) = 0;
+};
+
+// Installed system fonts, found with fontconfig and measured with FreeType.
+std::unique_ptr<FontProvider> createSystemFontProvider();
+
+} // namespace talon::layout

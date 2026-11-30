@@ -12,13 +12,15 @@ src/talon/     the engine (no UI, no platform code)
   net/         URL parser, TCP/TLS connections, HTTP/1.1 client, loader
   text/        character encodings (UTF-8, windows-1252)
   css/         CSS parser, selector matching, cascade, default stylesheet
+  layout/      box tree, block & inline layout, line breaking, fonts (FreeType + fontconfig)
 src/vireo/     the browser application
 tests/         engine tests and sample pages
 ```
 
 ## Build
 
-Needs a C++23 compiler, CMake, OpenSSL and zlib (`pacman -S cmake openssl zlib`).
+Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType and fontconfig
+(`pacman -S cmake openssl zlib freetype2 fontconfig`).
 
 ```sh
 cmake -B build -G Ninja
@@ -28,6 +30,7 @@ ctest --test-dir build                        # run tests
 ./build/vireo --headers --time https://en.wikipedia.org/wiki/Kestrel
 ./build/vireo --source example.com            # print the page source
 ./build/vireo --style example.com             # print the styled tree (computed CSS)
+./build/vireo --layout example.com            # print box positions and lines
 ./build/vireo tests/pages/hello.html          # local files work too
 ```
 
@@ -38,7 +41,9 @@ ctest --test-dir build                        # run tests
    (OpenSSL), redirects, chunked bodies, gzip/deflate, charset detection
 3. **CSS** ✅ parser, @media, selectors & combinators, specificity, !important,
    inline styles, inheritance, shorthands, var(), em/rem/% font sizes
-4. **Layout**: block and inline formatting, text shaping (HarfBuzz + FreeType)
+4. **Layout** ✅ block boxes (widths, auto margins, padding, borders, box-sizing,
+   min/max sizes, sibling margin collapsing), inline layout (line breaking, <br>,
+   white-space, text-align, line-height), inline-block shrink-to-fit, replaced elements
 5. **Paint + window**: draw to a window (SDL3), scrolling, clicking links
 6. **Browser UI**: address bar, tabs, history, keyboard-first controls, config file
 7. **Speed & polish**: images, forms, caching, profiling
@@ -51,6 +56,9 @@ Brotli, or data: URLs yet. Encodings beyond UTF-8 and windows-1252.
 
 CSS: :nth-child/:is/:where/:has, @import, calc(), units other than for font-size
 (resolved at layout), Bloom-filtered descendant matching, parallel stylesheet loading.
+
+Layout: floats, absolute/fixed positioning, flexbox, grid, real tables, parent/child
+margin collapsing, list markers, text shaping (HarfBuzz), font fallback for missing glyphs.
 
 HTML parser: table/select insertion modes (no implied `<tbody>`), the adoption agency algorithm
 for misnested formatting tags, foster parenting, SVG/MathML, `<template>`, and the
