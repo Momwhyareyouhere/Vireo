@@ -383,6 +383,119 @@ void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std
         style["animation-name"] = names;
         style["animation-fill-mode"] = fills;
         style["animation-iteration-count"] = counts;
+    } else if (name == "grid-row" || name == "grid-column") {
+        // "1 / 3", "span 2", "header"
+        std::string_view v = value;
+        size_t slash = v.find('/');
+        std::string start(slash == std::string_view::npos ? v : v.substr(0, slash));
+        std::string end = slash == std::string_view::npos ? "" : std::string(v.substr(slash + 1));
+        auto clean = [](std::string t) {
+            t.erase(0, t.find_first_not_of(" \t"));
+            t.erase(t.find_last_not_of(" \t") + 1);
+            return t;
+        };
+        start = clean(start);
+        end = clean(end);
+        bool isName = !start.empty() && !(start[0] >= '0' && start[0] <= '9') && start[0] != '-' && start != "auto" && !start.starts_with("span");
+        if (end.empty())
+            end = isName ? start : "auto";
+        style[name + "-start"] = start;
+        style[name + "-end"] = end;
+    } else if (name == "grid-area") {
+        // "name" or "row-start / column-start / row-end / column-end"
+        std::vector<std::string> parts;
+        size_t pos = 0;
+        std::string v = value;
+        while (true) {
+            size_t slash = v.find('/', pos);
+            std::string part = v.substr(pos, slash == std::string::npos ? std::string::npos : slash - pos);
+            part.erase(0, part.find_first_not_of(" \t"));
+            part.erase(part.find_last_not_of(" \t") + 1);
+            parts.push_back(part);
+            if (slash == std::string::npos)
+                break;
+            pos = slash + 1;
+        }
+        auto isName = [](const std::string& t) { return !t.empty() && !(t[0] >= '0' && t[0] <= '9') && t[0] != '-' && t != "auto" && !t.starts_with("span"); };
+        std::string rowStart = parts[0];
+        std::string colStart = parts.size() > 1 ? parts[1] : (isName(rowStart) ? rowStart : "auto");
+        std::string rowEnd = parts.size() > 2 ? parts[2] : (isName(rowStart) ? rowStart : "auto");
+        std::string colEnd = parts.size() > 3 ? parts[3] : (isName(colStart) ? colStart : "auto");
+        style["grid-row-start"] = rowStart;
+        style["grid-column-start"] = colStart;
+        style["grid-row-end"] = rowEnd;
+        style["grid-column-end"] = colEnd;
+    } else if (name == "grid-template") {
+        // "none", "<rows> / <columns>", or "'a a' 40px 'b c' 1fr / 100px 1fr"
+        std::string v = value;
+        if (lowercase(v) == "none") {
+            style["grid-template-rows"] = "none";
+            style["grid-template-columns"] = "none";
+            style["grid-template-areas"] = "none";
+            return;
+        }
+        size_t slash = std::string::npos;
+        int depth = 0;
+        char quote = 0;
+        for (size_t i = 0; i < v.size(); ++i) {
+            char c = v[i];
+            if (quote) {
+                if (c == quote)
+                    quote = 0;
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '(') {
+                ++depth;
+            } else if (c == ')') {
+                --depth;
+            } else if (c == '/' && depth == 0) {
+                slash = i;
+            }
+        }
+        std::string rows = v.substr(0, slash);
+        std::string columns = slash == std::string::npos ? "none" : v.substr(slash + 1);
+        if (rows.find_first_of("\"'") != std::string::npos) {
+            // Area strings, each optionally followed by its row size.
+            std::string areas, sizes;
+            size_t i = 0;
+            while (i < rows.size()) {
+                char c = rows[i];
+                if (c == '"' || c == '\'') {
+                    size_t close = rows.find(c, i + 1);
+                    if (close == std::string::npos)
+                        break;
+                    if (!areas.empty() && !sizes.empty() && sizes.back() != ' ')
+                        sizes += " ";
+                    else if (!areas.empty())
+                        sizes += "auto ";
+                    areas += (areas.empty() ? "" : " ") + rows.substr(i, close - i + 1);
+                    i = close + 1;
+                    // A size right after the string belongs to that row.
+                    size_t next = rows.find_first_not_of(" \t\n", i);
+                    if (next != std::string::npos && rows[next] != '"' && rows[next] != '\'') {
+                        size_t endSize = rows.find_first_of("\"'", next);
+                        std::string size = rows.substr(next, endSize == std::string::npos ? std::string::npos : endSize - next);
+                        size.erase(size.find_last_not_of(" \t\n") + 1);
+                        sizes += size + " ";
+                        i = endSize == std::string::npos ? rows.size() : endSize;
+                    }
+                } else {
+                    ++i;
+                }
+            }
+            style["grid-template-areas"] = areas;
+            style["grid-template-rows"] = sizes.empty() ? "none" : sizes;
+        } else {
+            style["grid-template-rows"] = rows;
+        }
+        style["grid-template-columns"] = columns;
+    } else if (name == "place-items" || name == "place-self" || name == "place-content") {
+        auto parts = splitValue(value);
+        std::string suffix = name.substr(6); // items / self / content
+        if (!parts.empty()) {
+            style["align-" + suffix] = parts[0];
+            style["justify-" + suffix] = parts.size() > 1 ? parts[1] : parts[0];
+        }
     } else if (name == "inset") {
         auto v = splitValue(value);
         if (!v.empty() && v.size() <= 4) {

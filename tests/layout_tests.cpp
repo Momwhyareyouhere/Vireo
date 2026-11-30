@@ -370,5 +370,53 @@ int main()
     expectEqual("relative moves its absolute children too",
                 borderBoxOf("<div style='position:relative;left:20px;height:10px'><div id=a style='position:absolute;left:0;top:0;width:5px;height:5px'></div></div>", posReset, "a"), "20,0 5x5");
 
+    // --- Grid ---
+    const char* gridReset = "body{margin:0} .g{display:grid} .g>div{height:10px}";
+    auto grid = [&](std::string_view columns, std::string_view items, std::string_view id, std::string_view extra = "") {
+        return borderBoxOf("<div class=g style='grid-template-columns:" + std::string(columns) + ";" + std::string(extra) + "'>" + std::string(items) + "</div>",
+                           gridReset, id);
+    };
+    const char* three = "<div id=a></div><div id=b></div><div id=c></div>";
+    expectEqual("fixed columns", grid("100px 200px", three, "b"), "100,0 200x10");
+    expectEqual("wraps to the next row", grid("100px 200px", three, "c"), "0,10 100x10");
+    expectEqual("fr columns", grid("1fr 3fr", three, "b"), "200,0 600x10");
+    expectEqual("gap", grid("1fr 1fr", three, "b", "gap:20px"), "410,0 390x10");
+    expectEqual("row gap", grid("1fr 1fr", three, "c", "gap:5px 20px"), "0,15 390x10");
+    expectEqual("repeat()", grid("repeat(3, 1fr)", three, "c"), "533,0 266x10");
+    expectEqual("auto-fill", grid("repeat(auto-fill, minmax(200px, 1fr))", three, "b"), "200,0 200x10");
+    expectEqual("auto-fit grows the used columns", grid("repeat(auto-fit, minmax(200px, 1fr))", three, "b"), "266,0 266x10");
+    expectEqual("auto column fits its content",
+                borderBoxOf("<div class=g style='grid-template-columns:auto 1fr'><span>abcd</span><span id=b>x</span></div>", "body{margin:0} .g{display:grid}", "b"), "32,0 768x20");
+    expectEqual("minmax grows to its max",
+                grid("minmax(100px, 200px) 1fr", three, "b"), "200,0 600x10");
+    expectEqual("explicit placement",
+                grid("100px 100px 100px", "<div></div><div id=x style='grid-column:3;grid-row:2'></div>", "x"), "200,10 100x10");
+    expectEqual("span to the last line", grid("100px 100px 100px", "<div id=x style='grid-column:1 / -1'></div>", "x"), "0,0 300x10");
+    expectEqual("span 2", grid("100px 100px 100px", "<div></div><div id=x style='grid-column:span 2'></div>", "x"), "100,0 200x10");
+    expectEqual("auto placement skips taken cells",
+                grid("100px 100px", "<div style='grid-column:1;grid-row:1'></div><div id=x></div>", "x"), "100,0 100x10");
+    {
+        std::string page = "<div class=g style=\"grid-template-columns:100px 1fr;grid-template-areas:'head head' 'nav main'\">"
+                           "<div id=m style='grid-area:main'></div><div id=n style='grid-area:nav'></div><div id=h style='grid-area:head'></div></div>";
+        expectEqual("area: head spans both columns", borderBoxOf(page, gridReset, "h"), "0,0 800x10");
+        expectEqual("area: nav", borderBoxOf(page, gridReset, "n"), "0,10 100x10");
+        expectEqual("area: main", borderBoxOf(page, gridReset, "m"), "100,10 700x10");
+    }
+    expectEqual("rows stretch items",
+                borderBoxOf("<div class=g style='grid-template-columns:1fr 1fr'><div style='height:50px'></div><div id=b></div></div>", "body{margin:0} .g{display:grid}", "b"), "400,0 400x50");
+    expectEqual("align-items: center",
+                borderBoxOf("<div class=g style='height:100px;align-items:center'><div id=a style='height:20px'></div></div>", "body{margin:0} .g{display:grid}", "a"), "0,40 800x20");
+    expectEqual("place-items: center",
+                borderBoxOf("<div class=g style='height:100px;place-items:center'><div id=a>abcd</div></div>", "body{margin:0} .g{display:grid}", "a"), "384,40 32x20");
+    expectEqual("justify-items: start shrinks items",
+                borderBoxOf("<div class=g style='justify-items:start'><div id=a>abc</div></div>", "body{margin:0} .g{display:grid}", "a"), "0,0 24x20");
+    expectEqual("fixed rows", grid("1fr", "<div></div><div id=b></div>", "b", "grid-template-rows:30px 40px"), "0,30 800x10");
+    expectEqual("grid-template shorthand",
+                borderBoxOf("<div class=g style='grid-template: 30px 1fr / 100px minmax(0,1fr)'><div></div><div id=b></div><div id=c></div></div>", gridReset, "b"), "100,0 700x10");
+    expectEqual("grid-template with areas",
+                borderBoxOf("<div class=g style=\"grid-template: 'a b' 25px 'c c' / 50px 1fr\"><div id=c style='grid-area:c'></div><div style='grid-area:a'></div></div>", gridReset, "c"), "0,25 800x10");
+    expectEqual("inline-grid shrinks to its columns",
+                borderBoxOf("<p><span id=g style='display:inline-grid;grid-template-columns:50px 50px'><span>a</span><span>b</span></span></p>", "body,p{margin:0}", "g"), "0,0 100x20");
+
     return test::summary("layout");
 }

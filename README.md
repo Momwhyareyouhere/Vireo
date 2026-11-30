@@ -68,9 +68,13 @@ ctest --test-dir build                        # run tests
 9. **Positioning** ✅ relative, absolute (insets, stretching, auto-margin centering,
    shrink-to-fit, static position), fixed (doesn't scroll, clickable), inset shorthand;
    positioned boxes paint on top by z-index; overflow clipping
-10. **Browser UI**: tabs, config file, find in page
-11. **Speed & polish**: forms, caching, connection reuse, profiling
-12. **JavaScript**: much later
+10. **CSS Grid** ✅ track lists (px, %, fr, auto, min/max-content, minmax, fit-content,
+    repeat, auto-fill/auto-fit), template areas, grid-template shorthand, line-based
+    placement with span and negative lines, auto-placement, track sizing, item
+    alignment, gaps; also calc()/min()/max()/clamp() and keyframe end states
+11. **Browser UI**: tabs, config file, find in page
+12. **Speed & polish**: forms, caching, connection reuse, profiling
+13. **JavaScript**: much later
 
 ### Known gaps
 
@@ -83,7 +87,7 @@ CSS: :nth-child/:is/:where/:has, @import, calc(), units other than for font-size
 Paint: SVG images, animated GIFs, gradients, partial opacity on images, CSS masks, rounded corners, shadows, z-index.
 
 Layout: sticky positioning (acts as relative), stacking contexts beyond z-index
-order, CSS grid, real tables, CSS animations,
+order, subgrid, grid-auto-flow: column/dense, real tables, CSS animations,
 web fonts, parent/child
 margin collapsing, list markers, text shaping (HarfBuzz), font fallback for missing glyphs.
 
