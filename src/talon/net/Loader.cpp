@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include "talon/net/Connection.h"
+#include "talon/net/Cookies.h"
 
 namespace talon::net {
 
@@ -156,48 +157,70 @@ std::expected<std::string, std::string> readResponse(Connection& connection)
     return raw;
 }
 
-std::expected<Response, std::string> fetchHttp(const URL& url, const LoadOptions& options)
+std::expected<Response, std::string> fetchHttp(const Request& request, const LoadOptions& options)
 {
+    const URL& url = request.url;
     bool useTls = url.scheme() == "https";
     auto connection = Connection::open(url.hostForConnecting(), url.port(), useTls, options.timeout, options.stop);
     if (!connection)
         return std::unexpected(connection.error());
 
-    std::string request;
-    request += "GET " + url.pathAndQuery() + " HTTP/1.1\r\n";
-    request += "Host: " + url.hostAndPort() + "\r\n";
-    request += "User-Agent: " + options.userAgent + "\r\n";
-    request += "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n";
-    request += "Accept-Language: en\r\n";
-    request += "Accept-Encoding: gzip, deflate\r\n";
-    request += "Connection: close\r\n";
-    request += "\r\n";
+    std::string head;
+    head += request.method + " " + url.pathAndQuery() + " HTTP/1.1\r\n";
+    head += "Host: " + url.hostAndPort() + "\r\n";
+    head += "User-Agent: " + options.userAgent + "\r\n";
+    head += "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n";
+    head += "Accept-Language: en\r\n";
+    head += "Accept-Encoding: gzip, deflate\r\n";
+    if (options.cookies) {
+        std::string cookies = options.cookies->header(url);
+        if (!cookies.empty())
+            head += "Cookie: " + cookies + "\r\n";
+    }
+    for (const auto& header : request.headers.all())
+        head += header.name + ": " + header.value + "\r\n";
+    if (request.method != "GET" && request.method != "HEAD")
+        head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
+    head += "Connection: close\r\n";
+    head += "\r\n";
 
-    if (auto written = (*connection)->writeAll(request); !written)
+    if (auto written = (*connection)->writeAll(head + request.body); !written)
         return std::unexpected(written.error());
 
     auto raw = readResponse(**connection);
     if (!raw)
         return std::unexpected(raw.error());
 
-    auto response = parseHttpResponse(*raw);
+    auto response = parseHttpResponse(*raw, request.method == "HEAD");
     if (!response)
         return std::unexpected(response.error());
     response->url = url;
+    if (options.cookies) {
+        for (const std::string& setCookie : response->headers.getAll("Set-Cookie"))
+            options.cookies->store(url, setCookie);
+    }
     return response;
 }
 
 } // namespace
 
-std::expected<Response, std::string> load(const URL& startUrl, const LoadOptions& options)
+std::expected<Response, std::string> load(const URL& url, const LoadOptions& options)
 {
-    URL url = startUrl;
+    Request request;
+    request.url = url;
+    return load(request, options);
+}
+
+std::expected<Response, std::string> load(const Request& startRequest, const LoadOptions& options)
+{
+    Request request = startRequest;
     for (int redirects = 0;; ++redirects) {
         if (options.stop.stop_requested())
             return std::unexpected("cancelled");
+        const URL& url = request.url;
         std::expected<Response, std::string> response;
         if (url.scheme() == "http" || url.scheme() == "https")
-            response = fetchHttp(url, options);
+            response = fetchHttp(request, options);
         else if (url.scheme() == "file")
             response = loadFile(url);
         else if (url.scheme() == "data")
@@ -221,7 +244,14 @@ std::expected<Response, std::string> load(const URL& startUrl, const LoadOptions
             return std::unexpected("invalid redirect location '" + *location + "'");
         if (!next->fragment())
             next->setFragment(url.fragment()); // fragments carry over redirects
-        url = std::move(*next);
+        // 301/302/303 turn a POST into a GET; 307/308 repeat the request as is.
+        if (response->status != 307 && response->status != 308 && request.method != "HEAD") {
+            Request get;
+            get.url = std::move(*next);
+            request = std::move(get);
+        } else {
+            request.url = std::move(*next);
+        }
     }
 }
 

@@ -13,7 +13,8 @@ namespace talon::paint {
 // One drawing command, in page coordinates.
 struct DisplayItem {
     // PushClip/PopClip bracket the items an overflow: hidden box clips.
-    enum class Kind { Rect, Text, Disc, Circle, Image, PushClip, PopClip };
+    // Line goes from (x, y) to (x2, y2), `width` thick.
+    enum class Kind { Rect, Text, Disc, Circle, Image, PushClip, PopClip, Line };
 
     Kind kind = Kind::Rect;
     float x = 0, y = 0, width = 0, height = 0; // Disc/Circle: center (x, y), radius = width, stroke = height
@@ -21,6 +22,7 @@ struct DisplayItem {
     std::string text;
     const layout::Font* font = nullptr;
     float baseline = 0;
+    float x2 = 0, y2 = 0;
     bool fixed = false; // part of a position: fixed box: doesn't scroll
 
     // Image: drawn at (x, y) in tiles of tileWidth x tileHeight, repeated as
@@ -41,7 +43,24 @@ struct DisplayList {
     float height = 0;
 };
 
-DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts, const layout::ImageSource* images = nullptr);
+// What a form control shows right now (its value lives in the page, not the DOM).
+struct ControlView {
+    std::string text;         // the value, the selected option, or a button's label
+    bool placeholder = false; // `text` is the placeholder (shown grayed)
+    bool checked = false;     // checkboxes and radio buttons
+    bool focused = false;
+    size_t caret = 0;         // byte offset into `text`, when focused
+};
+
+class ControlSource {
+public:
+    virtual ~ControlSource() = default;
+    virtual std::optional<ControlView> view(const dom::Element& control) const = 0;
+    virtual bool isFocused(const dom::Element& control) const = 0;
+};
+
+DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts, const layout::ImageSource* images = nullptr,
+                             const ControlSource* controls = nullptr);
 
 // Draws the list onto `canvas`, with page point (0, 0) at (offsetX, offsetY).
 // Items of position: fixed boxes use fixedOffsetY instead (no scrolling).

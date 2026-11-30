@@ -1,0 +1,16 @@
+<!doctype html>
+<title>Form test</title>
+<body style="font-family: sans-serif; margin: 24px">
+<h2>Sign up</h2>
+<form action="https://httpbin.org/post" method="post">
+  <p><label for=name>Name</label><br><input id=name name=name placeholder="Your name"></p>
+  <p><label>Password<br><input type=password name=password value="secret"></label></p>
+  <p><label><input type=checkbox name=news checked> Send me news</label>
+     <label><input type=checkbox name=terms> I agree</label></p>
+  <p>Plan: <label><input type=radio name=plan value=free checked> Free</label>
+     <label><input type=radio name=plan value=pro> Pro</label></p>
+  <p>Country <select name=country><option>Austria<option selected>Germany<option>Switzerland</select></p>
+  <p><textarea name=about rows=3 cols=30>Hello,
+I like birds.</textarea></p>
+  <p><input type=submit value="Create account"> <button type=reset>Reset</button></p>
+</form>

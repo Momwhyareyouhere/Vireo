@@ -51,6 +51,7 @@ ctest --test-dir build                          # run tests
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | new tab / close tab / reopen closed tab |
 | `Ctrl+Tab`, `Ctrl+PgDn`/`PgUp`, `Ctrl+1`…`9` | switch tabs |
 | `Ctrl+L` | address bar (URLs, files, or words to search) |
+| `Tab` / `Shift+Tab` | next / previous form field; `Enter` submits, `Esc` leaves the field |
 | `Ctrl+F`, `F3` / `Shift+F3` | find in page, next / previous match |
 | `Alt+Left` / `Alt+Right`, `F5`, `Esc` | back / forward, reload, stop |
 | middle-click or `Ctrl`+click a link | open it in a background tab |
@@ -67,6 +68,7 @@ window_width = 1280
 window_height = 860
 scroll_step = 60
 restore_session = true
+cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/cookies
 ```
 
 ## Roadmap
@@ -115,11 +117,15 @@ restore_session = true
     (home page, search engine, theme, window size, scroll speed), session restore,
     light and dark themes
 
+14. **Forms & cookies** ✅ text fields, passwords, textareas, checkboxes, radio groups,
+    selects with a dropdown, labels, buttons, reset, Tab focus, focus ring, placeholders,
+    maxlength; submission per the HTML standard (entry list, implicit submission,
+    submitter, formaction/formmethod/formtarget, urlencoded and multipart, GET and POST
+    with Origin/Referer); POST redirects (303 → GET); cookies per RFC 6265 (domain/host-
+    only, path, Expires/Max-Age, Secure, HttpOnly), shared by tabs and saved to disk
+
 ### Next, in order
 
-14. **Forms & cookies**: typing into inputs and textareas, checkboxes, radio buttons,
-    select menus, submitting forms (GET and POST); cookies, so sites can keep you
-    logged in and remember settings
 15. **Visual CSS**: ::before/::after, border-radius, box-shadow, gradients, transforms,
     :hover styles, position: sticky, text-overflow, letter-spacing, list-style-position
 16. **Text**: web fonts (@font-face), text shaping and font fallback (HarfBuzz) for

@@ -17,6 +17,7 @@
 #include "UrlInput.h"
 #include "talon/Page.h"
 #include "talon/gfx/Canvas.h"
+#include "talon/net/Cookies.h"
 
 namespace vireo {
 
@@ -221,7 +222,8 @@ struct TextField {
 // under `mutex` and wakes the window with an SDL event carrying the job; the
 // window takes ownership of the page, so threads never share a page.
 struct LoadJob {
-    talon::net::URL url;
+    talon::net::Request request;
+    talon::net::URL url; // request.url, for display
     int historyTarget = -1; // -1: push a new history entry
     std::mutex mutex;
     bool pageReady = false, committed = false;
@@ -234,7 +236,7 @@ struct LoadJob {
     std::atomic<bool> finished { false };
 };
 
-void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType, std::stop_token stop)
+void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType, talon::net::CookieJar* cookies, std::stop_token stop)
 {
     auto notify = [&] {
         SDL_Event event {};
@@ -244,11 +246,12 @@ void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType
     };
     talon::net::LoadOptions options;
     options.stop = stop;
+    options.cookies = cookies;
 
     // FreeType isn't thread-safe, so every load gets its own fonts; the page
     // keeps using them on the window's thread afterwards.
     auto fonts = talon::layout::createSystemFontProvider();
-    auto page = talon::Page::load(job.url, *fonts, viewport, options, talon::Page::Subresources::Stylesheets);
+    auto page = talon::Page::load(job.request, *fonts, viewport, options, talon::Page::Subresources::Stylesheets);
     if (stop.stop_requested()) {
         job.finished = true;
         return;
@@ -352,6 +355,8 @@ public:
         m_textCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
         m_fonts = talon::layout::createSystemFontProvider();
         m_loadEvent = SDL_RegisterEvents(1);
+        if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))
+            m_cookies.deserialize(readFile(cookiesPath()));
 
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(m_window, &w, &h);
@@ -407,6 +412,8 @@ public:
         }
         if (m_config.restoreSession && !std::getenv("VIREO_SNAPSHOT"))
             saveSession(sessionUrls());
+        if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))
+            writeFile(cookiesPath(), m_cookies.serialize());
         return 0;
     }
 
@@ -471,6 +478,7 @@ private:
 
     void tabChanged()
     {
+        closeSelect();
         setFocus(Focus::Page);
         if (tab().page)
             tab().page->setViewport(viewport());
@@ -529,17 +537,29 @@ private:
     // interactive until the new one is ready.
     void load(Tab& t, const talon::net::URL& url, int historyTarget)
     {
+        talon::net::Request request;
+        request.url = url;
+        load(t, request, historyTarget);
+    }
+
+    void load(Tab& t, const talon::net::Request& request, int historyTarget)
+    {
+        const talon::net::URL& url = request.url;
         retireJob(t);
+        if (&t == &tab())
+            closeSelect();
         if (url.serialize() == "about:home") {
             commitPage(t, startPage(url), nullptr, historyTarget);
             return;
         }
         auto job = std::make_shared<LoadJob>();
+        job->request = request;
         job->url = url;
         job->historyTarget = historyTarget;
         talon::layout::Viewport size = viewport();
         Uint32 eventType = m_loadEvent;
-        t.jobThread = std::jthread([job, size, eventType](std::stop_token stop) { runLoadJob(*job, size, eventType, stop); });
+        talon::net::CookieJar* cookies = m_config.cookies ? &m_cookies : nullptr;
+        t.jobThread = std::jthread([job, size, eventType, cookies](std::stop_token stop) { runLoadJob(*job, size, eventType, cookies, stop); });
         t.job = std::move(job);
         t.status = "Loading " + url.serialize() + " ...";
         if (!m_tabs.empty() && &t == &tab())
@@ -741,18 +761,110 @@ private:
 
     // --- Focus and fields ---------------------------------------------------
 
-    enum class Focus { Page, Address, Find };
+    // Page: keys scroll. Control: a form field on the page has focus.
+    enum class Focus { Page, Control, Address, Find };
 
     void setFocus(Focus focus)
     {
-        if (focus == m_focus)
-            return;
+        if (focus != Focus::Control && m_focus == Focus::Control && !m_tabs.empty() && tab().page)
+            tab().page->blur();
         m_focus = focus;
-        if (focus == Focus::Page)
-            SDL_StopTextInput(m_window);
-        else
+        bool wantsText = focus == Focus::Address || focus == Focus::Find
+            || (focus == Focus::Control && tab().page && tab().page->focusedControlTakesText());
+        if (wantsText)
             SDL_StartTextInput(m_window);
+        else
+            SDL_StopTextInput(m_window);
         m_dirty = true;
+    }
+
+    // --- Form interaction -----------------------------------------------------
+
+    // Acts on what a click or key did to a form on the page.
+    void applyInteraction(const talon::Page::Interaction& result)
+    {
+        using Effect = talon::Page::FormEffect;
+        Tab& t = tab();
+        switch (result.effect) {
+        case Effect::None:
+            break;
+        case Effect::Changed:
+            setFocus(t.page && t.page->focusedControl() ? Focus::Control : Focus::Page);
+            break;
+        case Effect::Submit:
+            if (result.request) {
+                if (result.newTab) {
+                    auto& newTab = this->newTab();
+                    load(newTab, *result.request, -1);
+                } else {
+                    setFocus(Focus::Page);
+                    load(t, *result.request, -1);
+                }
+            }
+            break;
+        case Effect::OpenSelect:
+            setFocus(Focus::Control);
+            openSelect(*result.select);
+            break;
+        }
+        m_dirty = true;
+    }
+
+    void revealFocusedControl()
+    {
+        Tab& t = tab();
+        const auto* control = t.page ? t.page->focusedControl() : nullptr;
+        auto rect = control ? t.page->elementRect(*control) : std::nullopt;
+        if (!rect)
+            return;
+        float view = viewport().height;
+        if (rect->y < t.scrollY || rect->bottom() > t.scrollY + view)
+            scrollTo(rect->y - view / 3);
+    }
+
+    struct SelectPopup {
+        const talon::dom::Element* element = nullptr;
+        std::vector<std::string> options;
+        Rect rect; // screen coordinates
+        int hover = -1;
+    };
+    static constexpr float kOptionHeight = 24;
+
+    void openSelect(const talon::dom::Element& select)
+    {
+        Tab& t = tab();
+        auto rect = t.page->elementRect(select);
+        if (!rect)
+            return;
+        m_select = SelectPopup {};
+        m_select.element = &select;
+        m_select.options = t.page->selectOptions(select);
+        m_select.hover = t.page->selectedIndex(select);
+        const auto& font = uiFont(13);
+        float width = rect->width;
+        for (const auto& option : m_select.options)
+            width = std::max(width, font.measure(option) + 24);
+        float height = kOptionHeight * static_cast<float>(m_select.options.size()) + 2;
+        float top = pageTop() + rect->y - t.scrollY + rect->height;
+        if (top + height > pageBottom() && pageTop() + rect->y - t.scrollY - height > pageTop())
+            top = pageTop() + rect->y - t.scrollY - height; // open upwards if there's no room below
+        m_select.rect = { rect->x, top, width, height };
+        m_selectOpen = true;
+    }
+
+    void closeSelect()
+    {
+        if (m_selectOpen) {
+            m_selectOpen = false;
+            m_dirty = true;
+        }
+    }
+
+    void chooseSelected(int index)
+    {
+        if (index >= 0 && tab().page)
+            tab().page->chooseOption(*m_select.element, index);
+        closeSelect();
     }
 
     void focusAddress()
@@ -864,6 +976,7 @@ private:
             m_dirty = true;
             break;
         case SDL_EVENT_MOUSE_WHEEL: {
+            closeSelect();
             float y = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
             scrollBy(-y * m_config.scrollStep);
             break;
@@ -881,6 +994,8 @@ private:
                 m_find.insert(event.text.text);
                 updateMatches(true);
                 m_dirty = true;
+            } else if (m_focus == Focus::Control && tab().page) {
+                applyInteraction(tab().page->typeText(event.text.text));
             }
             break;
         case SDL_EVENT_KEY_DOWN:
@@ -968,6 +1083,63 @@ private:
             m_dirty = true;
             return true;
         }
+        if (m_selectOpen) {
+            int n = static_cast<int>(m_select.options.size());
+            if (key == SDLK_DOWN && n > 0)
+                m_select.hover = std::min(n - 1, m_select.hover + 1);
+            else if (key == SDLK_UP && n > 0)
+                m_select.hover = std::max(0, m_select.hover - 1);
+            else if (key == SDLK_RETURN || key == SDLK_KP_ENTER || key == SDLK_SPACE)
+                chooseSelected(m_select.hover);
+            else if (key == SDLK_ESCAPE || key == SDLK_TAB)
+                closeSelect();
+            m_dirty = true;
+            return true;
+        }
+        if (key == SDLK_TAB && (m_focus == Focus::Page || m_focus == Focus::Control) && t.page) {
+            if (t.page->focusNextControl(!shift)) {
+                setFocus(Focus::Control);
+                revealFocusedControl();
+            }
+            m_dirty = true;
+            return true;
+        }
+        if (m_focus == Focus::Control && t.page) {
+            using EditKey = talon::Page::EditKey;
+            std::optional<EditKey> edit;
+            switch (key) {
+            case SDLK_BACKSPACE: edit = EditKey::Backspace; break;
+            case SDLK_DELETE: edit = EditKey::Delete; break;
+            case SDLK_LEFT: edit = EditKey::Left; break;
+            case SDLK_RIGHT: edit = EditKey::Right; break;
+            case SDLK_HOME: edit = EditKey::Home; break;
+            case SDLK_END: edit = EditKey::End; break;
+            case SDLK_RETURN:
+            case SDLK_KP_ENTER: edit = EditKey::Enter; break;
+            case SDLK_UP: edit = EditKey::Up; break;
+            case SDLK_DOWN: edit = EditKey::Down; break;
+            case SDLK_SPACE:
+                // In text fields the space arrives as text input instead.
+                if (!t.page->focusedControlTakesText())
+                    edit = EditKey::Space;
+                break;
+            case SDLK_ESCAPE:
+                setFocus(Focus::Page);
+                return true;
+            default:
+                break;
+            }
+            if (ctrl && key == SDLK_V && t.page->focusedControlTakesText()) {
+                if (char* clip = SDL_GetClipboardText()) {
+                    applyInteraction(t.page->typeText(clip));
+                    SDL_free(clip);
+                }
+                return true;
+            }
+            if (edit)
+                applyInteraction(t.page->editKey(*edit));
+            return true;
+        }
         if (m_focus == Focus::Find) {
             if (key == SDLK_RETURN || key == SDLK_KP_ENTER)
                 stepMatch(shift ? -1 : 1);
@@ -1014,10 +1186,19 @@ private:
     {
         std::string hover;
         SDL_Cursor* cursor = m_arrowCursor;
-        if (auto link = linkAt(x, y)) {
+        if (m_selectOpen) {
+            int option = m_select.rect.contains(x, y) ? static_cast<int>((y - m_select.rect.y - 1) / kOptionHeight) : m_select.hover;
+            if (option != m_select.hover) {
+                m_select.hover = option;
+                m_dirty = true;
+            }
+        } else if (auto link = linkAt(x, y)) {
             hover = link->serialize();
             cursor = m_handCursor;
         } else if (m_addressField.contains(x, y) || (m_findOpen && m_findField.contains(x, y))) {
+            cursor = m_textCursor;
+        } else if (tab().page && y >= pageTop() && y < pageBottom()
+                   && tab().page->isTextControlAt(x, y - pageTop() + tab().scrollY, tab().scrollY)) {
             cursor = m_textCursor;
         }
         SDL_SetCursor(cursor);
@@ -1039,6 +1220,14 @@ private:
             return true;
         }
         bool ctrl = SDL_GetModState() & SDL_KMOD_CTRL;
+
+        if (m_selectOpen) {
+            if (button == SDL_BUTTON_LEFT && m_select.rect.contains(x, y))
+                chooseSelected(static_cast<int>((y - m_select.rect.y - 1) / kOptionHeight));
+            else
+                closeSelect();
+            return true;
+        }
 
         // Tab strip: click selects, middle-click or the x closes, + opens.
         if (y < kTabStripHeight) {
@@ -1091,6 +1280,13 @@ private:
             return true;
         }
 
+        if (t.page && y >= pageTop()) {
+            auto result = t.page->click(x, y - pageTop() + t.scrollY, t.scrollY);
+            if (result.effect != talon::Page::FormEffect::None) {
+                applyInteraction(result);
+                return true;
+            }
+        }
         setFocus(Focus::Page);
         if (auto link = linkAt(x, y))
             followLink(*link, ctrl);
@@ -1156,6 +1352,8 @@ private:
         }
         drawScrollbar();
         drawStatus();
+        if (m_selectOpen)
+            drawSelect();
         m_canvas.resetClip();
         drawTabStrip();
         drawToolbar();
@@ -1175,6 +1373,25 @@ private:
             float y = m.rect.y + pageTop() - (m.fixed ? 0 : tab().scrollY);
             Color color = static_cast<int>(i) == m_matchIndex ? m_theme.findCurrent : m_theme.findMatch;
             m_canvas.fillRect(m.rect.x - 1, y, m.rect.width + 2, m.rect.height, color);
+        }
+    }
+
+    void drawSelect()
+    {
+        const Rect& r = m_select.rect;
+        m_canvas.fillRect(r.x, r.y, r.w, r.h, m_theme.border);
+        m_canvas.fillRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, m_theme.field);
+        const auto& font = uiFont(13);
+        int selected = tab().page ? tab().page->selectedIndex(*m_select.element) : -1;
+        for (size_t i = 0; i < m_select.options.size(); ++i) {
+            float y = r.y + 1 + kOptionHeight * static_cast<float>(i);
+            bool hovered = static_cast<int>(i) == m_select.hover;
+            if (hovered)
+                m_canvas.fillRect(r.x + 1, y, r.w - 2, kOptionHeight, m_theme.focus);
+            Color color = hovered ? Color { 255, 255, 255, 255 } : m_theme.text;
+            if (static_cast<int>(i) == selected && !hovered)
+                m_canvas.fillRect(r.x + 1, y, 3, kOptionHeight, m_theme.focus);
+            drawText(m_select.options[i], r.x + 10, y + 17, r.w - 16, color, font);
         }
     }
 
@@ -1359,7 +1576,8 @@ private:
 
     // --- Snapshots for testing ---------------------------------------------
     // VIREO_SNAPSHOT=out.png saves the window as a PNG and quits once every
-    // tab has loaded; VIREO_SNAPSHOT_FIND=words opens the find bar first.
+    // tab has loaded; VIREO_SNAPSHOT_FIND=words opens the find bar first, and
+    // VIREO_SNAPSHOT_TYPE=text types into the first text field.
 
     bool snapshotReady()
     {
@@ -1368,6 +1586,13 @@ private:
             return false;
         if (std::any_of(m_tabs.begin(), m_tabs.end(), [](const auto& t) { return t->loading() || !t->page; }))
             return false;
+        if (const char* text = std::getenv("VIREO_SNAPSHOT_TYPE"); text && !m_snapshotTypeDone && tab().page) {
+            m_snapshotTypeDone = true;
+            while (tab().page->focusNextControl(true) && !tab().page->focusedControlTakesText()) {
+            }
+            setFocus(Focus::Control);
+            tab().page->typeText(text);
+        }
         if (const char* find = std::getenv("VIREO_SNAPSHOT_FIND"); find && !m_snapshotFindDone) {
             m_snapshotFindDone = true;
             openFind();
@@ -1413,8 +1638,12 @@ private:
     std::vector<talon::Page::TextMatch> m_matches;
     int m_matchIndex = -1;
     bool m_snapshotFindDone = false;
+    bool m_snapshotTypeDone = false;
 
     std::string m_hoverLink;
+    talon::net::CookieJar m_cookies; // shared by all tabs' loads
+    SelectPopup m_select;
+    bool m_selectOpen = false;
 
     std::vector<Rect> m_tabRects, m_closeRects;
     Rect m_newTabButton, m_backButton, m_forwardButton, m_reloadButton, m_addressField;

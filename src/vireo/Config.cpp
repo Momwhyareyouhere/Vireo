@@ -50,6 +50,10 @@ scroll_step = 60
 
 # Reopen the tabs from last time when Vireo starts without a URL.
 restore_session = true
+
+# Let sites store cookies (needed to stay logged in). Long-lived cookies
+# are kept in ~/.local/share/vireo/cookies.
+cookies = true
 )";
 }
 
@@ -104,13 +108,14 @@ Config parseConfig(std::string_view text)
             int step = static_cast<int>(config.scrollStep);
             integer(step, 1, 2000);
             config.scrollStep = static_cast<float>(step);
-        } else if (key == "restore_session") {
+        } else if (key == "restore_session" || key == "cookies") {
+            bool& flag = key == "cookies" ? config.cookies : config.restoreSession;
             if (value == "true" || value == "yes" || value == "1")
-                config.restoreSession = true;
+                flag = true;
             else if (value == "false" || value == "no" || value == "0")
-                config.restoreSession = false;
+                flag = false;
             else
-                config.warnings.push_back("restore_session: expected true or false");
+                config.warnings.push_back(key + ": expected true or false");
         } else {
             config.warnings.push_back("unknown setting '" + key + "'");
         }
@@ -136,6 +141,23 @@ Config loadConfig()
     for (auto& warning : config.warnings)
         warning = path.string() + ": " + warning;
     return config;
+}
+
+std::filesystem::path cookiesPath() { return baseDirectory("XDG_DATA_HOME", ".local/share") / "cookies"; }
+
+std::string readFile(const std::filesystem::path& path)
+{
+    std::ifstream file(path);
+    std::stringstream text;
+    text << file.rdbuf();
+    return text.str();
+}
+
+void writeFile(const std::filesystem::path& path, const std::string& text)
+{
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    std::ofstream(path, std::ios::trunc) << text;
 }
 
 std::filesystem::path sessionPath() { return baseDirectory("XDG_STATE_HOME", ".local/state") / "session"; }

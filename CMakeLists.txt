@@ -34,6 +34,7 @@ add_library(talon STATIC
     src/talon/net/Connection.cpp
     src/talon/net/Http.cpp
     src/talon/net/Loader.cpp
+    src/talon/net/Cookies.cpp
     src/talon/text/Encoding.cpp
     src/talon/css/Stylesheet.cpp
     src/talon/css/StyleResolver.cpp
@@ -64,7 +65,7 @@ target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-foreach(name html_parser url http encoding css layout paint image loading svg)
+foreach(name html_parser url http encoding css layout paint image loading svg cookie forms)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)

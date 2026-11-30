@@ -16,6 +16,7 @@
 namespace talon {
 
 class PageImages;
+class PageForms;
 
 // A loaded web page and everything derived from it: DOM, styles, layout and
 // display list. This is the engine's main entry point for a browser.
@@ -34,6 +35,11 @@ public:
     // Fetches `url` (following redirects) and builds the page.
     static std::expected<std::unique_ptr<Page>, std::string>
     load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewport& viewport,
+         const net::LoadOptions& options = {}, Subresources subresources = Subresources::All);
+
+    // Same, for a request with a method and body (a submitted form).
+    static std::expected<std::unique_ptr<Page>, std::string>
+    load(const net::Request& request, layout::FontProvider& fonts, const layout::Viewport& viewport,
          const net::LoadOptions& options = {}, Subresources subresources = Subresources::All);
 
     // Builds a page from an already loaded response (e.g. stdin, built-in pages).
@@ -81,10 +87,50 @@ public:
     // Where to scroll for "#fragment": the element with that id (or <a name>).
     std::optional<float> anchorPosition(std::string_view fragment) const;
 
+    // --- Forms -------------------------------------------------------------
+    // Form controls keep their current value here, not in the DOM. Any
+    // change repaints (the display list is rebuilt; layout stays).
+
+    enum class FormEffect { None, Changed, Submit, OpenSelect };
+    struct Interaction {
+        Interaction(FormEffect e = FormEffect::None) : effect(e) {}
+        FormEffect effect = FormEffect::None;
+        std::optional<net::Request> request;   // Submit: what to load
+        bool newTab = false;                   // Submit: target=_blank
+        const dom::Element* select = nullptr;  // OpenSelect: show its options
+    };
+    enum class EditKey { Backspace, Delete, Left, Right, Home, End, Enter, Space, Up, Down };
+
+    // A click at page point (x, y): focuses fields, toggles checkboxes,
+    // submits forms... Returns None if no form control was hit (the caller
+    // then checks for links).
+    Interaction click(float x, float y, float scrollY = 0);
+    Interaction typeText(std::string_view text); // into the focused field
+    Interaction editKey(EditKey key);
+    bool focusNextControl(bool forward); // Tab / Shift+Tab
+    void blur();
+
+    const dom::Element* focusedControl() const;
+    bool focusedControlTakesText() const;                       // a text field or textarea
+    bool isTextControlAt(float x, float y, float scrollY = 0) const; // for the I-beam cursor
+    std::optional<layout::Rect> elementRect(const dom::Element& element) const; // border box
+    const dom::Element* elementById(std::string_view id) const;
+
+    std::vector<std::string> selectOptions(const dom::Element& select) const;
+    int selectedIndex(const dom::Element& select) const;
+    void chooseOption(const dom::Element& select, int index);
+
+    // The request a form submission makes (method, action, encoding), as
+    // the HTML standard describes; nullopt if the form can't be submitted.
+    std::optional<net::Request> submitForm(const dom::Element& form, const dom::Element* submitter) const;
+
 private:
     Page(layout::FontProvider& fonts, const layout::Viewport& viewport);
 
     void build(Subresources subresources, const net::LoadOptions& options);
+    void repaint();
+    const dom::Node* hitNode(float x, float y, float scrollY) const;
+    Interaction activate(const dom::Element& control);
     void loadStylesheets(bool fetch, const net::LoadOptions& options);
     void collectImages();
     void installImages(ImageMap images);
@@ -101,6 +147,7 @@ private:
     std::unique_ptr<css::StyledNode> m_styled;
     std::unique_ptr<layout::LayoutBox> m_layout;
     std::unique_ptr<PageImages> m_images;
+    std::unique_ptr<PageForms> m_forms;
     std::vector<std::string> m_pendingImageUrls;
     paint::DisplayList m_displayList;
     Timings m_timings;

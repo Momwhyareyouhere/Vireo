@@ -1058,6 +1058,16 @@ td, th { display: table-cell; padding: 1px; vertical-align: inherit } th { font-
 thead, tbody, tfoot, tr { vertical-align: middle }
 table { box-sizing: border-box }
 button, input, select, textarea, img, video, iframe { display: inline-block }
+input, textarea, select, button { font-family: sans-serif; font-size: 13.333px; font-weight: normal; font-style: normal;
+  color: black; line-height: normal; text-transform: none; text-indent: 0; text-align: start; letter-spacing: normal }
+input, textarea { background-color: white; border: 1px solid #767676; padding: 1px 2px }
+textarea { font-family: monospace; white-space: pre-wrap }
+input[type=hidden] { display: none }
+input[type=checkbox], input[type=radio] { border-style: none; padding: 0; background-color: transparent; margin: 3px 3px 3px 4px }
+input[type=submit], input[type=reset], input[type=button], input[type=file], button, select {
+  background-color: #efefef; border: 1px solid #767676; padding: 1px 6px; text-align: center }
+select { padding: 1px 2px; text-align: start }
+option, optgroup, datalist { display: none }
 
 html { color: black; font-family: serif; font-size: medium; line-height: normal }
 body { margin: 8px }

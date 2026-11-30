@@ -11,15 +11,22 @@
 
 namespace talon::net {
 
+class CookieJar;
+
 struct LoadOptions {
     int maxRedirects = 10;
     std::chrono::milliseconds timeout { 15000 };
     std::string userAgent = "Mozilla/5.0 (X11; Linux x86_64) Vireo/0.1 Talon/0.1";
-    std::stop_token stop; // request_stop() on its source cancels loading
+    std::stop_token stop;          // request_stop() on its source cancels loading
+    CookieJar* cookies = nullptr;  // sends and stores cookies when set
 };
 
-// Loads an http:, https: or file: URL, following redirects.
+// Loads an http:, https:, file: or data: URL, following redirects.
 std::expected<Response, std::string> load(const URL& url, const LoadOptions& options = {});
+
+// Same, for a request with a method and body (e.g. a form POST). After a
+// 301/302/303 redirect the browser switches to GET, as browsers do.
+std::expected<Response, std::string> load(const Request& request, const LoadOptions& options = {});
 
 // Loads several URLs at once on up to `parallel` threads. Results are in the
 // same order as `urls`.

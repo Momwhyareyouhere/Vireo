@@ -133,8 +133,8 @@ const layout::LineBox* firstLine(const LayoutBox& box)
 
 class Builder {
 public:
-    Builder(DisplayList& list, layout::FontProvider& fonts, const layout::ImageSource* images)
-        : m_list(list), m_fonts(fonts), m_images(images) {}
+    Builder(DisplayList& list, layout::FontProvider& fonts, const layout::ImageSource* images, const ControlSource* controls)
+        : m_list(list), m_fonts(fonts), m_images(images), m_controls(controls) {}
 
     void paintRoot(const LayoutBox& root)
     {
@@ -306,6 +306,11 @@ private:
             addRect(border.x, border.y, box.border.left, border.height, sideColor("left"));
             addRect(border.right() - box.border.right, border.y, box.border.right, border.height, sideColor("right"));
 
+            if (box.replaced && box.element() && m_controls) {
+                const std::string& tag = box.element()->tagName();
+                if (tag == "input" || tag == "textarea" || tag == "select")
+                    paintControl(box, color);
+            }
             bool isSvg = box.replaced && box.element() && box.element()->tagName() == "svg";
             if (isSvg && box.styled && box.content.width >= 1 && box.content.height >= 1) {
                 auto image = std::make_shared<gfx::Image>();
@@ -457,6 +462,135 @@ private:
         addImage(std::move(image), x, y, tw, th, repeatX, repeatY, box.borderBox());
     }
 
+    void addLine(float x1, float y1, float x2, float y2, float thickness, gfx::Color color)
+    {
+        DisplayItem item;
+        item.kind = DisplayItem::Kind::Line;
+        item.x = x1;
+        item.y = y1;
+        item.x2 = x2;
+        item.y2 = y2;
+        item.width = thickness;
+        item.color = faded(color);
+        push(std::move(item));
+    }
+
+    void addText(std::string text, float x, float baseline, const layout::Font& font, gfx::Color color)
+    {
+        DisplayItem item;
+        item.kind = DisplayItem::Kind::Text;
+        item.text = std::move(text);
+        item.font = &font;
+        item.x = x;
+        item.baseline = baseline;
+        item.y = baseline - font.ascent();
+        item.width = font.measure(item.text);
+        item.height = font.ascent() + font.descent();
+        item.color = faded(color);
+        push(std::move(item));
+    }
+
+    // The inside of a form control: its text, caret, check mark or arrow.
+    void paintControl(const LayoutBox& box, gfx::Color color)
+    {
+        const dom::Element& e = *box.element();
+        auto view = m_controls->view(e);
+        if (!view)
+            return;
+        const std::string& tag = e.tagName();
+        std::string type;
+        if (const std::string* t = e.getAttribute("type")) {
+            for (char c : *t)
+                type += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        }
+        Rect c = box.content;
+        constexpr gfx::Color kAccent { 0, 117, 255, 255 };
+        if (view->focused || m_controls->isFocused(e)) {
+            // Focus ring, like browsers draw around the active control.
+            Rect b = box.borderBox();
+            gfx::Color ring { 16, 104, 230, 255 };
+            addRect(b.x - 2, b.y - 2, b.width + 4, 2, ring);
+            addRect(b.x - 2, b.bottom(), b.width + 4, 2, ring);
+            addRect(b.x - 2, b.y, 2, b.height, ring);
+            addRect(b.right(), b.y, 2, b.height, ring);
+        }
+        constexpr gfx::Color kOutline { 118, 118, 118, 255 };
+        constexpr gfx::Color kPlaceholder { 117, 117, 117, 255 };
+
+        if (tag == "input" && (type == "checkbox" || type == "radio")) {
+            float size = std::min(c.width, c.height);
+            float x = c.x + (c.width - size) / 2, y = c.y + (c.height - size) / 2;
+            if (type == "radio") {
+                DisplayItem disc;
+                disc.kind = DisplayItem::Kind::Disc;
+                disc.x = x + size / 2;
+                disc.y = y + size / 2;
+                disc.width = size / 2;
+                disc.color = faded(view->checked ? kAccent : gfx::Color { 255, 255, 255, 255 });
+                push(disc);
+                DisplayItem ring = disc;
+                ring.kind = DisplayItem::Kind::Circle;
+                ring.width = size / 2 - 0.5f;
+                ring.height = 1;
+                ring.color = faded(view->checked ? kAccent : kOutline);
+                push(ring);
+                if (view->checked) {
+                    DisplayItem dot = disc;
+                    dot.width = size * 0.2f;
+                    dot.color = faded({ 255, 255, 255, 255 });
+                    push(dot);
+                }
+            } else {
+                gfx::Color edge = view->checked ? kAccent : kOutline;
+                addRect(x, y, size, size, edge);
+                if (!view->checked)
+                    addRect(x + 1, y + 1, size - 2, size - 2, { 255, 255, 255, 255 });
+                else {
+                    addLine(x + size * 0.22f, y + size * 0.52f, x + size * 0.42f, y + size * 0.72f, 1.8f, { 255, 255, 255, 255 });
+                    addLine(x + size * 0.42f, y + size * 0.72f, x + size * 0.78f, y + size * 0.3f, 1.8f, { 255, 255, 255, 255 });
+                }
+            }
+            return;
+        }
+
+        const layout::Font& font = m_fonts.font(layout::fontFor(*box.style));
+        gfx::Color textColor = view->placeholder ? kPlaceholder : color;
+        pushClip(c);
+        if (tag == "textarea") {
+            float lineHeight = font.lineSpacing();
+            size_t start = 0;
+            float y = c.y;
+            while (true) {
+                size_t newline = view->text.find('\n', start);
+                std::string line = view->text.substr(start, newline == std::string::npos ? std::string::npos : newline - start);
+                addText(line, c.x, y + font.ascent(), font, textColor);
+                if (view->focused && view->caret >= start && view->caret <= start + line.size())
+                    addRect(c.x + font.measure(std::string_view(line).substr(0, view->caret - start)), y, 1, lineHeight, color);
+                if (newline == std::string::npos)
+                    break;
+                start = newline + 1;
+                y += lineHeight;
+            }
+        } else {
+            bool isButton = tag == "input" && (type == "submit" || type == "button" || type == "reset" || type == "file");
+            float available = c.width - (tag == "select" ? 16 : 0);
+            float textWidth = font.measure(view->text);
+            float caretX = view->focused ? font.measure(std::string_view(view->text).substr(0, view->caret)) : 0;
+            float shift = std::max(0.f, caretX - available + 1); // keep the caret in view
+            float x = isButton ? c.x + (c.width - textWidth) / 2 : c.x - shift;
+            float baseline = c.y + (c.height - (font.ascent() + font.descent())) / 2 + font.ascent();
+            addText(view->text, x, baseline, font, textColor);
+            if (view->focused)
+                addRect(c.x - shift + caretX, baseline - font.ascent(), 1, font.ascent() + font.descent(), color);
+            if (tag == "select") {
+                float ax = c.right() - 8, ay = c.y + c.height / 2;
+                addLine(ax - 4, ay - 2, ax, ay + 2, 1.5f, color);
+                addLine(ax, ay + 2, ax + 4, ay - 2, 1.5f, color);
+            }
+        }
+        popClip();
+    }
+
     void paintMarker(const LayoutBox& box, gfx::Color color)
     {
         std::string type = prop(*box.style, "list-style-type");
@@ -560,6 +694,7 @@ private:
     DisplayList& m_list;
     layout::FontProvider& m_fonts;
     const layout::ImageSource* m_images = nullptr;
+    const ControlSource* m_controls = nullptr;
     const LayoutBox* m_skipBackground = nullptr;
     float m_opacity = 1;
 
@@ -578,10 +713,11 @@ private:
 
 } // namespace
 
-DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts, const layout::ImageSource* images)
+DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts, const layout::ImageSource* images,
+                             const ControlSource* controls)
 {
     DisplayList list;
-    Builder(list, fonts, images).paintRoot(root);
+    Builder(list, fonts, images, controls).paintRoot(root);
     return list;
 }
 
@@ -670,6 +806,9 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
         } else if (item.kind == DisplayItem::Kind::Image) {
             y0 = item.clipY + offsetY;
             y1 = y0 + item.clipHeight;
+        } else if (item.kind == DisplayItem::Kind::Line) {
+            y0 = std::min(item.y, item.y2) + offsetY - item.width;
+            y1 = std::max(item.y, item.y2) + offsetY + item.width;
         } else if (item.kind == DisplayItem::Kind::Disc || item.kind == DisplayItem::Kind::Circle) {
             y0 = item.y + offsetY - item.width - 1;
             y1 = item.y + offsetY + item.width + 1;
@@ -693,6 +832,9 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
             break;
         case DisplayItem::Kind::Image:
             drawImageItem(item, canvas, offsetX, offsetY);
+            break;
+        case DisplayItem::Kind::Line:
+            canvas.drawLine(item.x + offsetX, item.y + offsetY, item.x2 + offsetX, item.y2 + offsetY, item.width, item.color);
             break;
         case DisplayItem::Kind::PushClip:
         case DisplayItem::Kind::PopClip:

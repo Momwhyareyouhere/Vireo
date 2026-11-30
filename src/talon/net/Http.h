@@ -21,10 +21,20 @@ public:
 
     // Case-insensitive lookup; returns the first match.
     const std::string* get(std::string_view name) const;
+    // Every value of a header that can repeat (Set-Cookie).
+    std::vector<std::string> getAll(std::string_view name) const;
     const std::vector<Header>& all() const { return m_headers; }
 
 private:
     std::vector<Header> m_headers;
+};
+
+// What to fetch: GET by default, or e.g. a POST with a form body.
+struct Request {
+    URL url;
+    std::string method = "GET";
+    std::string body;
+    Headers headers; // extra request headers: Content-Type, Origin, Referer...
 };
 
 struct Response {

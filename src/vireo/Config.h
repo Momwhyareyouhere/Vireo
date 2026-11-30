@@ -16,6 +16,7 @@ struct Config {
     int windowHeight = 860;
     float scrollStep = 60;
     bool restoreSession = true;
+    bool cookies = true;
 
     std::vector<std::string> warnings; // unknown keys and bad values, for the user
 };
@@ -33,5 +34,10 @@ Config loadConfig();
 std::filesystem::path sessionPath();
 std::vector<std::string> loadSession();
 void saveSession(const std::vector<std::string>& urls);
+
+// Where cookies are kept between runs ($XDG_DATA_HOME/vireo/cookies).
+std::filesystem::path cookiesPath();
+std::string readFile(const std::filesystem::path& path);
+void writeFile(const std::filesystem::path& path, const std::string& text);
 
 } // namespace vireo

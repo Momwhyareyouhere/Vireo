@@ -79,6 +79,16 @@ const std::string* Headers::get(std::string_view name) const
     return nullptr;
 }
 
+std::vector<std::string> Headers::getAll(std::string_view name) const
+{
+    std::vector<std::string> values;
+    for (const auto& header : m_headers) {
+        if (equalsIgnoringCase(header.name, name))
+            values.push_back(header.value);
+    }
+    return values;
+}
+
 std::string Response::mimeType() const
 {
     const std::string* contentType = headers.get("Content-Type");

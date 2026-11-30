@@ -1,6 +1,7 @@
 #include "talon/Page.h"
 
 #include <algorithm>
+#include <charconv>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -259,6 +260,823 @@ Page::Page(layout::FontProvider& fonts, const layout::Viewport& viewport)
 
 Page::~Page() = default;
 
+// ---------------------------------------------------------------------------
+// Forms
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::string lower(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out)
+        c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    return out;
+}
+
+const std::string& tagOf(const dom::Element& e) { return e.tagName(); }
+
+std::string attribute(const dom::Element& e, std::string_view name)
+{
+    const std::string* v = e.getAttribute(name);
+    return v ? *v : std::string {};
+}
+
+// input type, normalized ("text" for missing or unknown types).
+std::string inputType(const dom::Element& e)
+{
+    std::string type = lower(attribute(e, "type"));
+    static constexpr std::string_view known[] = {
+        "text", "search", "email", "url", "tel", "password", "number", "date", "time", "datetime-local", "month", "week",
+        "checkbox", "radio", "submit", "reset", "button", "hidden", "image", "file", "color", "range",
+    };
+    for (std::string_view k : known) {
+        if (type == k)
+            return type;
+    }
+    return "text";
+}
+
+bool isControl(const dom::Element& e)
+{
+    const std::string& tag = tagOf(e);
+    return tag == "input" || tag == "textarea" || tag == "select" || tag == "button";
+}
+
+bool takesText(const dom::Element& e)
+{
+    if (tagOf(e) == "textarea")
+        return true;
+    if (tagOf(e) != "input")
+        return false;
+    std::string type = inputType(e);
+    return type != "checkbox" && type != "radio" && type != "submit" && type != "reset" && type != "button"
+        && type != "hidden" && type != "image" && type != "file" && type != "color" && type != "range";
+}
+
+bool isSubmitButton(const dom::Element& e)
+{
+    if (tagOf(e) == "button") {
+        std::string type = lower(attribute(e, "type"));
+        return type.empty() || type == "submit";
+    }
+    if (tagOf(e) == "input") {
+        std::string type = inputType(e);
+        return type == "submit" || type == "image";
+    }
+    return false;
+}
+
+bool isDisabled(const dom::Element& e)
+{
+    for (const dom::Node* n = &e; n; n = n->parent()) {
+        if (n->isElement()) {
+            const auto& el = static_cast<const dom::Element&>(*n);
+            if (el.hasAttribute("disabled") && (isControl(el) || tagOf(el) == "fieldset" || tagOf(el) == "optgroup"))
+                return true;
+        }
+    }
+    return false;
+}
+
+std::string textOf(const dom::Node& node)
+{
+    std::string text;
+    for (const auto& child : node.children()) {
+        if (child->isText())
+            text += static_cast<const dom::Text&>(*child).data();
+        else
+            text += textOf(*child);
+    }
+    return text;
+}
+
+std::string collapse(std::string_view text)
+{
+    std::string out;
+    bool space = false;
+    for (char c : text) {
+        if (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
+            space = !out.empty();
+        } else {
+            if (space)
+                out += ' ';
+            out += c;
+            space = false;
+        }
+    }
+    return out;
+}
+
+void collectOptions(const dom::Node& node, std::vector<const dom::Element*>& out)
+{
+    for (const auto& child : node.children()) {
+        if (!child->isElement())
+            continue;
+        const auto& e = static_cast<const dom::Element&>(*child);
+        if (tagOf(e) == "option")
+            out.push_back(&e);
+        else if (tagOf(e) == "optgroup")
+            collectOptions(e, out);
+    }
+}
+
+std::string optionLabel(const dom::Element& option)
+{
+    if (const std::string* label = option.getAttribute("label"); label && !label->empty())
+        return *label;
+    return collapse(textOf(option));
+}
+
+std::string optionValue(const dom::Element& option)
+{
+    if (const std::string* value = option.getAttribute("value"))
+        return *value;
+    return collapse(textOf(option));
+}
+
+size_t previousCharacter(const std::string& s, size_t pos)
+{
+    if (pos == 0)
+        return 0;
+    --pos;
+    while (pos > 0 && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80)
+        --pos;
+    return pos;
+}
+
+size_t nextCharacter(const std::string& s, size_t pos)
+{
+    if (pos >= s.size())
+        return s.size();
+    ++pos;
+    while (pos < s.size() && (static_cast<unsigned char>(s[pos]) & 0xC0) == 0x80)
+        ++pos;
+    return pos;
+}
+
+// application/x-www-form-urlencoded
+std::string formEncode(std::string_view s)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '*' || c == '-' || c == '.' || c == '_')
+            out += static_cast<char>(c);
+        else if (c == ' ')
+            out += '+';
+        else {
+            out += '%';
+            out += kHex[c >> 4];
+            out += kHex[c & 0xF];
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+// The current state of every form control on a page.
+class PageForms final : public paint::ControlSource {
+public:
+    struct State {
+        std::string value;
+        bool checked = false;
+        int selected = -1;
+    };
+
+    explicit PageForms(const dom::Document& document)
+        : m_document(document)
+    {
+        indexIds(document);
+    }
+
+    State& state(const dom::Element& e) const
+    {
+        auto [it, inserted] = m_states.try_emplace(&e);
+        if (inserted) {
+            State& s = it->second;
+            if (tagOf(e) == "textarea") {
+                s.value = textOf(e);
+            } else if (tagOf(e) == "select") {
+                auto options = optionsOf(e);
+                s.selected = options.empty() ? -1 : 0;
+                for (size_t i = 0; i < options.size(); ++i) {
+                    if (options[i]->hasAttribute("selected"))
+                        s.selected = static_cast<int>(i);
+                }
+            } else {
+                s.value = attribute(e, "value");
+                s.checked = e.hasAttribute("checked");
+            }
+        }
+        return it->second;
+    }
+
+    void reset(const dom::Element& e) { m_states.erase(&e); }
+
+    std::vector<const dom::Element*> optionsOf(const dom::Element& select) const
+    {
+        std::vector<const dom::Element*> options;
+        collectOptions(select, options);
+        return options;
+    }
+
+    std::optional<paint::ControlView> view(const dom::Element& e) const override
+    {
+        paint::ControlView v;
+        const std::string& tag = tagOf(e);
+        bool isFocused = &e == focused;
+        if (tag == "select") {
+            auto options = optionsOf(e);
+            int selected = state(e).selected;
+            if (selected >= 0 && selected < static_cast<int>(options.size()))
+                v.text = optionLabel(*options[static_cast<size_t>(selected)]);
+            return v;
+        }
+        if (tag == "input") {
+            std::string type = inputType(e);
+            if (type == "checkbox" || type == "radio") {
+                v.checked = state(e).checked;
+                return v;
+            }
+            if (type == "submit" || type == "reset" || type == "button") {
+                const std::string* value = e.getAttribute("value");
+                v.text = value ? *value : type == "submit" ? "Submit" : type == "reset" ? "Reset" : "";
+                return v;
+            }
+            if (type == "file") {
+                v.text = "Choose File";
+                return v;
+            }
+            if (type == "hidden" || type == "image")
+                return std::nullopt;
+        }
+        if (tag != "input" && tag != "textarea")
+            return std::nullopt;
+
+        const State& s = state(e);
+        v.focused = isFocused;
+        if (s.value.empty() && !isFocused && e.hasAttribute("placeholder")) {
+            v.text = attribute(e, "placeholder");
+            v.placeholder = true;
+            return v;
+        }
+        if (tag == "input" && inputType(e) == "password") {
+            // One '*' per character; the caret moves with them.
+            size_t characters = 0, before = 0;
+            for (size_t i = 0; i < s.value.size(); ++i) {
+                if ((static_cast<unsigned char>(s.value[i]) & 0xC0) != 0x80) {
+                    if (i < caret)
+                        ++before;
+                    ++characters;
+                }
+            }
+            v.text = std::string(characters, '*');
+            v.caret = before;
+            return v;
+        }
+        v.text = s.value;
+        v.caret = std::min(caret, s.value.size());
+        return v;
+    }
+
+    bool isFocused(const dom::Element& e) const override { return &e == focused; }
+
+    const dom::Element* byId(std::string_view id) const
+    {
+        auto it = m_ids.find(std::string(id));
+        return it == m_ids.end() ? nullptr : it->second;
+    }
+
+    const dom::Element* formOwner(const dom::Element& e) const
+    {
+        if (const std::string* form = e.getAttribute("form")) {
+            const dom::Element* owner = byId(*form);
+            return owner && tagOf(*owner) == "form" ? owner : nullptr;
+        }
+        for (const dom::Node* n = e.parent(); n; n = n->parent()) {
+            if (n->isElement() && tagOf(static_cast<const dom::Element&>(*n)) == "form")
+                return static_cast<const dom::Element*>(n);
+        }
+        return nullptr;
+    }
+
+    // Controls in tree order (optionally only those of one form).
+    std::vector<const dom::Element*> controls(const dom::Element* form = nullptr) const
+    {
+        std::vector<const dom::Element*> out;
+        auto walk = [&](auto& self, const dom::Node& n) -> void {
+            if (n.isElement()) {
+                const auto& e = static_cast<const dom::Element&>(n);
+                if (isControl(e) && (!form || formOwner(e) == form))
+                    out.push_back(&e);
+            }
+            for (const auto& child : n.children())
+                self(self, *child);
+        };
+        walk(walk, m_document);
+        return out;
+    }
+
+    const dom::Element* focused = nullptr;
+    size_t caret = 0; // byte offset in the focused field's value
+
+private:
+    void indexIds(const dom::Node& n)
+    {
+        if (n.isElement()) {
+            if (const std::string* id = static_cast<const dom::Element&>(n).getAttribute("id"))
+                m_ids.emplace(*id, static_cast<const dom::Element*>(&n));
+        }
+        for (const auto& child : n.children())
+            indexIds(*child);
+    }
+
+    const dom::Document& m_document;
+    std::unordered_map<std::string, const dom::Element*> m_ids;
+    mutable std::unordered_map<const dom::Element*, State> m_states;
+};
+
+void Page::repaint()
+{
+    if (m_layout)
+        m_displayList = paint::buildDisplayList(*m_layout, m_fonts, m_images.get(), m_forms.get());
+}
+
+const dom::Element* Page::elementById(std::string_view id) const { return m_forms ? m_forms->byId(id) : nullptr; }
+const dom::Element* Page::focusedControl() const { return m_forms ? m_forms->focused : nullptr; }
+bool Page::focusedControlTakesText() const { return focusedControl() && takesText(*focusedControl()); }
+
+const dom::Node* Page::hitNode(float x, float y, float scrollY) const
+{
+    return m_layout ? hitTest(*m_layout, x, y, scrollY) : nullptr;
+}
+
+bool Page::isTextControlAt(float x, float y, float scrollY) const
+{
+    for (const dom::Node* n = hitNode(x, y, scrollY); n; n = n->parent()) {
+        if (n->isElement() && isControl(static_cast<const dom::Element&>(*n)))
+            return takesText(static_cast<const dom::Element&>(*n));
+    }
+    return false;
+}
+
+std::optional<layout::Rect> Page::elementRect(const dom::Element& element) const
+{
+    std::optional<layout::Rect> found;
+    auto walk = [&](auto& self, const layout::LayoutBox& box) -> void {
+        if (found)
+            return;
+        if (box.element() == &element) {
+            found = box.borderBox();
+            return;
+        }
+        for (const auto& child : box.children)
+            self(self, *child);
+        for (const auto& line : box.lines) {
+            for (const auto& f : line.fragments) {
+                if (f.box)
+                    self(self, *f.box);
+            }
+        }
+    };
+    if (m_layout)
+        walk(walk, *m_layout);
+    if (found)
+        return found;
+
+    // An inline element has no box of its own: cover its text fragments.
+    auto inside = [&](const dom::Node* node) {
+        for (; node; node = node->parent()) {
+            if (node == &element)
+                return true;
+        }
+        return false;
+    };
+    auto unite = [&](auto& self, const layout::LayoutBox& box) -> void {
+        for (const auto& line : box.lines) {
+            for (const auto& f : line.fragments) {
+                if (f.box) {
+                    self(self, *f.box);
+                } else if (inside(f.node)) {
+                    if (!found) {
+                        found = f.rect;
+                    } else {
+                        float x0 = std::min(found->x, f.rect.x), y0 = std::min(found->y, f.rect.y);
+                        float x1 = std::max(found->right(), f.rect.right()), y1 = std::max(found->bottom(), f.rect.bottom());
+                        found = layout::Rect { x0, y0, x1 - x0, y1 - y0 };
+                    }
+                }
+            }
+        }
+        for (const auto& child : box.children)
+            self(self, *child);
+    };
+    if (m_layout)
+        unite(unite, *m_layout);
+    return found;
+}
+
+Page::Interaction Page::click(float x, float y, float scrollY)
+{
+    if (!m_forms)
+        return {};
+    for (const dom::Node* n = hitNode(x, y, scrollY); n; n = n->parent()) {
+        if (!n->isElement())
+            continue;
+        const auto& e = static_cast<const dom::Element&>(*n);
+        if (isControl(e))
+            return activate(e);
+        if (tagOf(e) == "label") {
+            // A label acts on its control: for="id", or the control inside it.
+            const dom::Element* control = nullptr;
+            if (const std::string* target = e.getAttribute("for"))
+                control = m_forms->byId(*target);
+            if (!control) {
+                for (const dom::Element* c : m_forms->controls()) {
+                    for (const dom::Node* p = c->parent(); p && !control; p = p->parent()) {
+                        if (p == &e)
+                            control = c;
+                    }
+                    if (control)
+                        break;
+                }
+            }
+            if (control && isControl(*control))
+                return activate(*control);
+            return {};
+        }
+        if (tagOf(e) == "a" && e.hasAttribute("href"))
+            break; // links are the caller's business
+    }
+    if (m_forms->focused) {
+        blur();
+        return { FormEffect::Changed };
+    }
+    return {};
+}
+
+Page::Interaction Page::activate(const dom::Element& control)
+{
+    if (isDisabled(control))
+        return {};
+    const std::string& tag = tagOf(control);
+    auto focusOn = [&](size_t caret) {
+        m_forms->focused = &control;
+        m_forms->caret = caret;
+    };
+
+    if (tag == "input") {
+        std::string type = inputType(control);
+        if (type == "hidden")
+            return {};
+        if (type == "checkbox") {
+            focusOn(0);
+            auto& s = m_forms->state(control);
+            s.checked = !s.checked;
+            repaint();
+            return { FormEffect::Changed };
+        }
+        if (type == "radio") {
+            focusOn(0);
+            // Checking one radio button unchecks the others in its group.
+            std::string name = attribute(control, "name");
+            const dom::Element* form = m_forms->formOwner(control);
+            if (!name.empty()) {
+                for (const dom::Element* other : m_forms->controls()) {
+                    if (other != &control && tagOf(*other) == "input" && inputType(*other) == "radio"
+                        && attribute(*other, "name") == name && m_forms->formOwner(*other) == form)
+                        m_forms->state(*other).checked = false;
+                }
+            }
+            m_forms->state(control).checked = true;
+            repaint();
+            return { FormEffect::Changed };
+        }
+        if (type == "reset") {
+            if (const dom::Element* form = m_forms->formOwner(control)) {
+                for (const dom::Element* c : m_forms->controls(form))
+                    m_forms->reset(*c);
+                repaint();
+            }
+            return { FormEffect::Changed };
+        }
+        if (type == "submit" || type == "image") {
+            const dom::Element* form = m_forms->formOwner(control);
+            if (!form)
+                return {};
+            Interaction result { FormEffect::Submit };
+            result.request = submitForm(*form, &control);
+            std::string target = lower(control.hasAttribute("formtarget") ? attribute(control, "formtarget") : attribute(*form, "target"));
+            result.newTab = target == "_blank";
+            return result.request ? result : Interaction {};
+        }
+        if (type == "button" || type == "file" || type == "color" || type == "range") {
+            focusOn(0);
+            repaint();
+            return { FormEffect::Changed };
+        }
+        focusOn(m_forms->state(control).value.size()); // text fields: caret at the end
+        repaint();
+        return { FormEffect::Changed };
+    }
+    if (tag == "textarea") {
+        focusOn(m_forms->state(control).value.size());
+        repaint();
+        return { FormEffect::Changed };
+    }
+    if (tag == "select") {
+        focusOn(0);
+        repaint();
+        Interaction result { FormEffect::OpenSelect };
+        result.select = &control;
+        return result;
+    }
+    if (tag == "button") {
+        std::string type = lower(attribute(control, "type"));
+        const dom::Element* form = m_forms->formOwner(control);
+        if (type == "reset" && form) {
+            for (const dom::Element* c : m_forms->controls(form))
+                m_forms->reset(*c);
+            repaint();
+            return { FormEffect::Changed };
+        }
+        if ((type.empty() || type == "submit") && form) {
+            Interaction result { FormEffect::Submit };
+            result.request = submitForm(*form, &control);
+            std::string target = lower(control.hasAttribute("formtarget") ? attribute(control, "formtarget") : attribute(*form, "target"));
+            result.newTab = target == "_blank";
+            return result.request ? result : Interaction {};
+        }
+    }
+    return {};
+}
+
+void Page::blur()
+{
+    if (m_forms && m_forms->focused) {
+        m_forms->focused = nullptr;
+        repaint();
+    }
+}
+
+Page::Interaction Page::typeText(std::string_view text)
+{
+    if (!m_forms || !m_forms->focused || !takesText(*m_forms->focused))
+        return {};
+    const dom::Element& control = *m_forms->focused;
+    auto& s = m_forms->state(control);
+    std::string clean;
+    for (char c : text) {
+        if (tagOf(control) == "textarea" || (c != '\n' && c != '\r'))
+            clean += c;
+    }
+    // maxlength counts characters
+    if (const std::string* max = control.getAttribute("maxlength")) {
+        int limit = -1;
+        std::from_chars(max->data(), max->data() + max->size(), limit);
+        if (limit >= 0) {
+            auto characters = [](std::string_view v) { return std::count_if(v.begin(), v.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }); };
+            while (!clean.empty() && characters(s.value) + characters(clean) > limit) {
+                clean.pop_back();
+                while (!clean.empty() && (static_cast<unsigned char>(clean.back()) & 0xC0) == 0x80)
+                    clean.pop_back();
+            }
+        }
+    }
+    s.value.insert(std::min(m_forms->caret, s.value.size()), clean);
+    m_forms->caret += clean.size();
+    repaint();
+    return { FormEffect::Changed };
+}
+
+Page::Interaction Page::editKey(EditKey key)
+{
+    if (!m_forms || !m_forms->focused)
+        return {};
+    const dom::Element& control = *m_forms->focused;
+    const std::string& tag = tagOf(control);
+
+    if (tag == "select") {
+        auto options = m_forms->optionsOf(control);
+        auto& s = m_forms->state(control);
+        if ((key == EditKey::Up || key == EditKey::Down) && !options.empty()) {
+            s.selected = std::clamp(s.selected + (key == EditKey::Down ? 1 : -1), 0, static_cast<int>(options.size()) - 1);
+            repaint();
+            return { FormEffect::Changed };
+        }
+        if (key == EditKey::Enter || key == EditKey::Space) {
+            Interaction result { FormEffect::OpenSelect };
+            result.select = &control;
+            return result;
+        }
+        return {};
+    }
+    if (!takesText(control)) {
+        // checkboxes, radios, buttons: Space or Enter activates them
+        if (key == EditKey::Space || (key == EditKey::Enter && (isSubmitButton(control) || tag == "button")))
+            return activate(control);
+        return {};
+    }
+
+    auto& s = m_forms->state(control);
+    size_t& caret = m_forms->caret;
+    caret = std::min(caret, s.value.size());
+    switch (key) {
+    case EditKey::Backspace:
+        if (caret > 0) {
+            size_t start = previousCharacter(s.value, caret);
+            s.value.erase(start, caret - start);
+            caret = start;
+        }
+        break;
+    case EditKey::Delete:
+        if (caret < s.value.size())
+            s.value.erase(caret, nextCharacter(s.value, caret) - caret);
+        break;
+    case EditKey::Left: caret = previousCharacter(s.value, caret); break;
+    case EditKey::Right: caret = nextCharacter(s.value, caret); break;
+    case EditKey::Home: caret = 0; break;
+    case EditKey::End: caret = s.value.size(); break;
+    case EditKey::Space: return typeText(" ");
+    case EditKey::Enter: {
+        if (tag == "textarea")
+            return typeText("\n");
+        // "Implicit submission": Enter submits the field's form, as if its
+        // first submit button was pressed.
+        const dom::Element* form = m_forms->formOwner(control);
+        if (!form)
+            return {};
+        const dom::Element* submitter = nullptr;
+        size_t textFields = 0;
+        for (const dom::Element* c : m_forms->controls(form)) {
+            if (!submitter && isSubmitButton(*c) && !isDisabled(*c))
+                submitter = c;
+            textFields += takesText(*c) && tagOf(*c) == "input";
+        }
+        if (submitter)
+            return activate(*submitter);
+        if (textFields > 1)
+            return {}; // no button and several fields: the standard says no
+        Interaction result { FormEffect::Submit };
+        result.request = submitForm(*form, nullptr);
+        result.newTab = lower(attribute(*form, "target")) == "_blank";
+        return result.request ? result : Interaction {};
+    }
+    default:
+        return {};
+    }
+    repaint();
+    return { FormEffect::Changed };
+}
+
+bool Page::focusNextControl(bool forward)
+{
+    if (!m_forms)
+        return false;
+    std::vector<const dom::Element*> focusable;
+    for (const dom::Element* c : m_forms->controls()) {
+        if (!isDisabled(*c) && !(tagOf(*c) == "input" && inputType(*c) == "hidden") && elementRect(*c))
+            focusable.push_back(c);
+    }
+    if (focusable.empty())
+        return false;
+    auto it = std::find(focusable.begin(), focusable.end(), m_forms->focused);
+    size_t index;
+    if (it == focusable.end())
+        index = forward ? 0 : focusable.size() - 1;
+    else if (forward)
+        index = (static_cast<size_t>(it - focusable.begin()) + 1) % focusable.size();
+    else
+        index = (static_cast<size_t>(it - focusable.begin()) + focusable.size() - 1) % focusable.size();
+    const dom::Element* next = focusable[index];
+    m_forms->focused = next;
+    m_forms->caret = takesText(*next) ? m_forms->state(*next).value.size() : 0;
+    repaint();
+    return true;
+}
+
+std::vector<std::string> Page::selectOptions(const dom::Element& select) const
+{
+    std::vector<std::string> labels;
+    if (m_forms) {
+        for (const dom::Element* option : m_forms->optionsOf(select))
+            labels.push_back(optionLabel(*option));
+    }
+    return labels;
+}
+
+int Page::selectedIndex(const dom::Element& select) const { return m_forms ? m_forms->state(select).selected : -1; }
+
+void Page::chooseOption(const dom::Element& select, int index)
+{
+    if (!m_forms)
+        return;
+    int count = static_cast<int>(m_forms->optionsOf(select).size());
+    if (index >= 0 && index < count) {
+        m_forms->state(select).selected = index;
+        repaint();
+    }
+}
+
+std::optional<net::Request> Page::submitForm(const dom::Element& form, const dom::Element* submitter) const
+{
+    if (!m_forms)
+        return std::nullopt;
+    auto formAttribute = [&](std::string_view submitterName, std::string_view formName) {
+        if (submitter && submitter->hasAttribute(submitterName))
+            return attribute(*submitter, submitterName);
+        return attribute(form, formName);
+    };
+
+    // The entry list (HTML: "constructing the entry list").
+    std::vector<std::pair<std::string, std::string>> entries;
+    for (const dom::Element* c : m_forms->controls(&form)) {
+        if (isDisabled(*c))
+            continue;
+        std::string name = attribute(*c, "name");
+        const std::string& tag = tagOf(*c);
+        if (tag == "button" || isSubmitButton(*c) || (tag == "input" && (inputType(*c) == "reset" || inputType(*c) == "button"))) {
+            if (c == submitter && !name.empty()) {
+                if (tag == "input" && inputType(*c) == "image") {
+                    entries.emplace_back(name + ".x", "0");
+                    entries.emplace_back(name + ".y", "0");
+                } else {
+                    entries.emplace_back(name, attribute(*c, "value"));
+                }
+            }
+            continue;
+        }
+        if (name.empty())
+            continue;
+        if (tag == "select") {
+            auto options = m_forms->optionsOf(*c);
+            int selected = m_forms->state(*c).selected;
+            if (selected >= 0 && selected < static_cast<int>(options.size()))
+                entries.emplace_back(name, optionValue(*options[static_cast<size_t>(selected)]));
+        } else if (tag == "textarea") {
+            std::string value;
+            for (char ch : m_forms->state(*c).value) // newlines are sent as CRLF
+                value += ch == '\n' ? std::string("\r\n") : std::string(1, ch);
+            entries.emplace_back(name, value);
+        } else {
+            std::string type = inputType(*c);
+            if (type == "checkbox" || type == "radio") {
+                if (m_forms->state(*c).checked)
+                    entries.emplace_back(name, c->hasAttribute("value") ? attribute(*c, "value") : "on");
+            } else if (type == "file") {
+                entries.emplace_back(name, ""); // no file picking yet
+            } else {
+                entries.emplace_back(name, m_forms->state(*c).value);
+            }
+        }
+    }
+
+    std::string actionText = formAttribute("formaction", "action");
+    auto action = actionText.empty() ? std::optional<net::URL>(m_response.url) : net::URL::parse(actionText, &m_response.url);
+    if (!action || (action->scheme() != "http" && action->scheme() != "https" && action->scheme() != "file"))
+        return std::nullopt; // javascript: and friends aren't supported
+    std::string method = lower(formAttribute("formmethod", "method"));
+    std::string enctype = lower(formAttribute("formenctype", "enctype"));
+
+    std::string encoded;
+    for (const auto& [name, value] : entries)
+        encoded += (encoded.empty() ? "" : "&") + formEncode(name) + "=" + formEncode(value);
+
+    net::Request request;
+    std::string referer = m_response.url.serialize(false);
+    if (method == "post") {
+        request.url = *action;
+        request.method = "POST";
+        if (enctype == "multipart/form-data") {
+            std::string boundary = "----VireoFormBoundary" + std::to_string(std::hash<std::string>{}(encoded) & 0xFFFFFFFF);
+            for (const auto& [name, value] : entries) {
+                std::string safeName;
+                for (char ch : name)
+                    safeName += ch == '"' ? std::string("%22") : std::string(1, ch);
+                request.body += "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + safeName + "\"\r\n\r\n" + value + "\r\n";
+            }
+            request.body += "--" + boundary + "--\r\n";
+            request.headers.add("Content-Type", "multipart/form-data; boundary=" + boundary);
+        } else {
+            request.body = encoded;
+            request.headers.add("Content-Type", "application/x-www-form-urlencoded");
+        }
+        std::string origin = m_response.url.scheme() + "://" + m_response.url.hostAndPort();
+        request.headers.add("Origin", origin);
+    } else {
+        // GET: the entries replace the action URL's query.
+        std::string base = action->scheme() + "://" + action->hostAndPort() + action->path();
+        auto url = net::URL::parse(base + "?" + encoded);
+        if (!url)
+            return std::nullopt;
+        request.url = *url;
+    }
+    request.headers.add("Referer", referer);
+    return request;
+}
+
 std::optional<float> Page::anchorPosition(std::string_view fragment) const
 {
     if (!m_layout || fragment.empty())
@@ -272,8 +1090,17 @@ std::expected<std::unique_ptr<Page>, std::string>
 Page::load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewport& viewport,
            const net::LoadOptions& options, Subresources subresources)
 {
+    net::Request request;
+    request.url = url;
+    return load(request, fonts, viewport, options, subresources);
+}
+
+std::expected<std::unique_ptr<Page>, std::string>
+Page::load(const net::Request& request, layout::FontProvider& fonts, const layout::Viewport& viewport,
+           const net::LoadOptions& options, Subresources subresources)
+{
     auto start = Clock::now();
-    auto response = net::load(url, options);
+    auto response = net::load(request, options);
     if (!response)
         return std::unexpected(response.error());
     double loadMs = millisecondsSince(start);
@@ -339,6 +1166,7 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
 
     start = Clock::now();
     m_images = std::make_unique<PageImages>(m_response.url);
+    m_forms = std::make_unique<PageForms>(*m_document);
     collectImages();
     if (subresources == Subresources::All)
         installImages(fetchImages(m_pendingImageUrls, options));
@@ -472,7 +1300,7 @@ void Page::relayout()
     m_timings.layout = millisecondsSince(start);
 
     start = Clock::now();
-    m_displayList = paint::buildDisplayList(*m_layout, m_fonts, m_images.get());
+    m_displayList = paint::buildDisplayList(*m_layout, m_fonts, m_images.get(), m_forms.get());
     m_timings.paint = millisecondsSince(start);
 }
 

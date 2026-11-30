@@ -385,23 +385,57 @@ Intrinsic intrinsicSize(const LayoutBox& box, float containingWidth, const Conte
     float defaultWidth = 300, defaultHeight = 150; // video, iframe, canvas, svg...
     if (tag == "img") {
         defaultWidth = defaultHeight = 0;
-    } else if (tag == "input") {
+    } else if (tag == "input" || tag == "textarea" || tag == "select") {
+        const Font& font = ctx.fonts.font(describeFont(s));
+        float lineHeight = std::round(font.lineSpacing());
+        auto number = [&](std::string_view name, int fallback) {
+            const std::string* v = element->getAttribute(name);
+            int n = fallback;
+            if (v)
+                std::from_chars(v->data(), v->data() + v->size(), n);
+            return n > 0 ? n : fallback;
+        };
         const std::string* type = element->getAttribute("type");
         std::string t = type ? lowercase(*type) : "text";
-        if (t == "hidden")
+        if (tag == "textarea") {
+            defaultWidth = font.measure("0") * static_cast<float>(number("cols", 20));
+            defaultHeight = lineHeight * static_cast<float>(number("rows", 2));
+        } else if (tag == "select") {
+            // As wide as the longest option, plus room for the arrow.
+            float widest = 0;
+            auto walk = [&](auto& self, const dom::Node& n) -> void {
+                for (const auto& child : n.children()) {
+                    if (!child->isElement())
+                        continue;
+                    const auto& option = static_cast<const dom::Element&>(*child);
+                    if (option.tagName() == "option") {
+                        std::string text;
+                        for (const auto& t2 : option.children()) {
+                            if (t2->isText())
+                                text += static_cast<const dom::Text&>(*t2).data();
+                        }
+                        widest = std::max(widest, font.measure(trimWhitespace(text)));
+                    } else if (option.tagName() == "optgroup") {
+                        self(self, option);
+                    }
+                }
+            };
+            walk(walk, *element);
+            defaultWidth = widest + 20;
+            defaultHeight = lineHeight;
+        } else if (t == "hidden") {
             defaultWidth = defaultHeight = 0;
-        else if (t == "checkbox" || t == "radio")
+        } else if (t == "checkbox" || t == "radio") {
             defaultWidth = defaultHeight = 13;
-        else {
-            defaultWidth = 150;
-            defaultHeight = std::round(fs * 1.4f);
+        } else if (t == "submit" || t == "reset" || t == "button" || t == "file") {
+            const std::string* value = element->getAttribute("value");
+            std::string label = t == "file" ? "Choose File" : value ? *value : t == "submit" ? "Submit" : t == "reset" ? "Reset" : "";
+            defaultWidth = font.measure(label);
+            defaultHeight = lineHeight;
+        } else {
+            defaultWidth = font.measure("0") * static_cast<float>(number("size", 20));
+            defaultHeight = lineHeight;
         }
-    } else if (tag == "textarea") {
-        defaultWidth = 200;
-        defaultHeight = std::round(fs * 3);
-    } else if (tag == "select") {
-        defaultWidth = 100;
-        defaultHeight = std::round(fs * 1.4f);
     }
 
     auto attribute = [&](std::string_view name) -> std::optional<float> {
