@@ -25,8 +25,10 @@ public:
     virtual float lineSpacing() const = 0;                  // "line-height: normal", px
     virtual float size() const = 0;
 
-    // Draws `utf8` with its baseline starting at (x, baseline).
-    virtual void draw(gfx::Canvas&, std::string_view /*utf8*/, float /*x*/, float /*baseline*/, gfx::Color) const {}
+    // Draws `utf8` with its baseline starting at (x, baseline), adding
+    // `letterSpacing` after every character and `wordSpacing` after spaces.
+    virtual void draw(gfx::Canvas&, std::string_view /*utf8*/, float /*x*/, float /*baseline*/, gfx::Color,
+                      float /*letterSpacing*/ = 0, float /*wordSpacing*/ = 0) const {}
 };
 
 // Finds and caches fonts. Layout only talks to this interface, so tests can

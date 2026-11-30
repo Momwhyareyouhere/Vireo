@@ -80,15 +80,17 @@ public:
     float lineSpacing() const override { return m_lineSpacing; }
     float size() const override { return m_size; }
 
-    void draw(gfx::Canvas& canvas, std::string_view text, float x, float baseline, gfx::Color color) const override
+    void draw(gfx::Canvas& canvas, std::string_view text, float x, float baseline, gfx::Color color,
+              float letterSpacing, float wordSpacing) const override
     {
         float pen = x;
         int y = static_cast<int>(std::lround(baseline));
         for (size_t i = 0; i < text.size();) {
-            const Glyph& g = glyph(nextCodePoint(text, i));
+            uint32_t cp = nextCodePoint(text, i);
+            const Glyph& g = glyph(cp);
             if (!g.bitmap.empty())
                 canvas.drawMask(static_cast<int>(std::lround(pen)) + g.left, y - g.top, g.bitmap.data(), g.width, g.rows, g.width, color);
-            pen += g.advance;
+            pen += g.advance + letterSpacing + (cp == ' ' ? wordSpacing : 0);
         }
     }
 

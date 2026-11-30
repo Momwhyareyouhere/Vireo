@@ -450,5 +450,22 @@ int main()
     expectEqual("thead and tbody rows",
                 borderBoxOf("<table><thead><tr><th>h</th></tr></thead><tbody><tr><td id=a>x</td></tr></tbody></table>", collapse, "a"), "0,20 8x20");
 
+    // --- Transforms, spacing, inside markers ---
+    expectEqual("translate px", borderBoxOf("<div id=a style='width:10px;height:10px;transform:translate(5px, 7px)'></div>", flexReset, "a"), "5,7 10x10");
+    expectEqual("translate % of the box", borderBoxOf("<div id=a style='width:40px;height:20px;transform:translate(-50%, -50%)'></div>", flexReset, "a"), "-20,-10 40x20");
+    expectEqual("translateY", borderBoxOf("<div id=a style='width:10px;height:10px;transform:translateY(3px) rotate(45deg)'></div>", flexReset, "a"), "0,3 10x10");
+    expectEqual("centering trick",
+                borderBoxOf("<div style='position:relative;width:200px;height:100px'><div id=a style='position:absolute;left:50%;top:50%;width:40px;height:20px;transform:translate(-50%,-50%)'></div></div>", flexReset, "a"),
+                "80,40 40x20");
+    expectEqual("translate doesn't move siblings",
+                borderBoxOf("<div style='height:10px;transform:translateY(50px)'></div><div id=b style='height:5px'></div>", flexReset, "b"), "0,10 800x5");
+    expectEqual("letter-spacing widens text", borderBoxOf("<span id=s style='display:inline-block;letter-spacing:2px'>abc</span>", flexReset, "s"), "0,0 30x20");
+    expectEqual("word-spacing widens spaces", borderBoxOf("<span id=s style='display:inline-block;word-spacing:10px'>a b</span>", flexReset, "s"), "0,0 34x20");
+    {
+        auto page = load("<ul style='list-style-position:inside;padding:0;margin:0'><li id=l>item</li></ul>", flexReset);
+        auto run = linesOf(findBox(*page->root, "l"));
+        expect("inside marker is text on the first line", run && !run->lines.empty() && run->lines[0].fragments[0].text.starts_with("\xE2\x80\xA2"));
+    }
+
     return test::summary("layout");
 }

@@ -34,56 +34,6 @@ float fontSizeOf(const css::ComputedStyle& style)
     return size;
 }
 
-std::string toAlpha(int n, bool upper)
-{
-    std::string out;
-    while (n > 0) {
-        --n;
-        out.insert(out.begin(), static_cast<char>((upper ? 'A' : 'a') + n % 26));
-        n /= 26;
-    }
-    return out;
-}
-
-std::string toRoman(int n, bool upper)
-{
-    static const std::pair<int, const char*> numerals[] = {
-        { 1000, "m" }, { 900, "cm" }, { 500, "d" }, { 400, "cd" }, { 100, "c" }, { 90, "xc" },
-        { 50, "l" }, { 40, "xl" }, { 10, "x" }, { 9, "ix" }, { 5, "v" }, { 4, "iv" }, { 1, "i" },
-    };
-    std::string out;
-    for (auto [value, text] : numerals) {
-        for (; n >= value; n -= value)
-            out += text;
-    }
-    if (upper) {
-        for (char& c : out)
-            c = static_cast<char>(c - 32);
-    }
-    return out;
-}
-
-// The position of an <li> in its list, counting from <ol start>.
-int listItemNumber(const dom::Element& item)
-{
-    int number = 1;
-    const dom::Node* parent = item.parent();
-    if (!parent)
-        return number;
-    if (parent->isElement()) {
-        const std::string* start = static_cast<const dom::Element*>(parent)->getAttribute("start");
-        if (start)
-            std::from_chars(start->data(), start->data() + start->size(), number);
-    }
-    for (const auto& sibling : parent->children()) {
-        if (sibling.get() == &item)
-            break;
-        if (sibling->isElement() && static_cast<const dom::Element&>(*sibling).tagName() == "li")
-            ++number;
-    }
-    return number;
-}
-
 // Splits on whitespace outside parentheses: "0 1px rgba(0, 0, 0, .2)" -> 3 words.
 std::vector<std::string> words(std::string_view s)
 {
@@ -211,6 +161,7 @@ public:
                 for (const Rect& clip : d.clips)
                     pushClip(clip);
                 m_painting = d.box;
+                m_containerBottom = d.containerBottom;
                 paintBox(*d.box);
                 for (size_t i = 0; i < d.clips.size(); ++i)
                     popClip();
@@ -226,6 +177,7 @@ private:
     void push(DisplayItem item)
     {
         item.fixed = m_inFixed;
+        item.sticky = m_sticky;
         m_list.items.push_back(std::move(item));
     }
 
@@ -402,7 +354,7 @@ private:
         const std::string& position = prop(s, "position");
         bool positioned = !position.empty() && position != "static";
         if (positioned && &box != m_painting) {
-            Deferred d { &box, zIndex(s), m_opacity, m_inFixed || box.fixed, {} };
+            Deferred d { &box, zIndex(s), m_opacity, m_inFixed || box.fixed, {}, m_containerBottom };
             // In-flow (relative/sticky) boxes stay inside their ancestors' clips;
             // absolute ones usually escape them, so drop those clips.
             if (position == "relative" || position == "sticky")
@@ -415,6 +367,16 @@ private:
         bool savedFixed = m_inFixed;
         if (box.fixed)
             m_inFixed = true;
+        int savedSticky = m_sticky;
+        if (position == "sticky") {
+            css::LengthContext context;
+            context.fontSize = fontSizeOf(s);
+            if (auto top = css::resolveLength(prop(s, "top"), context)) {
+                Rect margin = box.marginBox();
+                m_list.sticky.push_back({ *top, margin.y, margin.height, m_containerBottom });
+                m_sticky = static_cast<int>(m_list.sticky.size()) - 1;
+            }
+        }
 
         const std::string& visibility = prop(s, "visibility");
         bool visible = visibility != "hidden" && visibility != "collapse";
@@ -431,6 +393,7 @@ private:
         if (m_opacity <= 0.01f) {
             m_opacity = savedOpacity;
             m_inFixed = savedFixed;
+            m_sticky = savedSticky;
             return;
         }
 
@@ -530,14 +493,18 @@ private:
             pushClip(box.paddingBox());
         if (clipRadii)
             m_roundClips.push_back({ box.paddingBox(), innerRadii(*clipRadii, box.border) });
+        float savedContainerBottom = m_containerBottom;
+        m_containerBottom = box.content.bottom();
         for (const auto& child : box.children)
             paintBox(*child);
+        m_containerBottom = savedContainerBottom;
         if (clipRadii)
             m_roundClips.pop_back();
         if (clips)
             popClip();
         m_opacity = savedOpacity;
         m_inFixed = savedFixed;
+        m_sticky = savedSticky;
     }
 
     static int zIndex(const css::ComputedStyle& s)
@@ -799,8 +766,8 @@ private:
         std::string type = prop(*box.style, "list-style-type");
         if (type.empty())
             type = "disc";
-        if (type == "none")
-            return;
+        if (type == "none" || prop(*box.style, "list-style-position") == "inside")
+            return; // inside markers are laid out as text
 
         const layout::Font& font = m_fonts.font(layout::fontFor(*box.style));
         float fs = fontSizeOf(*box.style);
@@ -826,19 +793,8 @@ private:
             return;
         }
 
-        int n = box.element() ? listItemNumber(*box.element()) : 1;
-        std::string label;
-        if (type == "lower-alpha" || type == "lower-latin")
-            label = toAlpha(n, false);
-        else if (type == "upper-alpha" || type == "upper-latin")
-            label = toAlpha(n, true);
-        else if (type == "lower-roman")
-            label = toRoman(n, false);
-        else if (type == "upper-roman")
-            label = toRoman(n, true);
-        else
-            label = std::to_string(n);
-        label += ".";
+        int n = box.element() ? layout::listItemNumber(*box.element()) : 1;
+        std::string label = layout::listMarkerText(type, n);
 
         DisplayItem item;
         item.kind = DisplayItem::Kind::Text;
@@ -853,8 +809,21 @@ private:
 
     void paintLines(const LayoutBox& run)
     {
+        // text-overflow: ellipsis on a clipping container cuts lines with "…".
+        const css::ComputedStyle& container = *run.style;
+        bool clips = false;
+        for (std::string_view name : { "overflow", "overflow-x" }) {
+            const std::string& v = prop(container, name);
+            clips = clips || v == "hidden" || v == "clip" || v == "auto" || v == "scroll";
+        }
+        bool ellipsis = clips && prop(container, "text-overflow") == "ellipsis";
+        float clipRight = run.content.right();
+
         for (const auto& line : run.lines) {
+            bool cut = false;
             for (const auto& f : line.fragments) {
+                if (cut)
+                    break;
                 if (f.box) {
                     paintBox(*f.box);
                     continue;
@@ -875,8 +844,25 @@ private:
                 item.text = f.text;
                 item.font = f.font;
                 item.color = faded(color);
+                item.letterSpacing = layout::letterSpacingOf(s);
+                item.wordSpacing = layout::wordSpacingOf(s);
                 if (item.color.a == 0)
                     continue;
+                if (ellipsis && f.font && f.rect.right() > clipRight + 0.5f) {
+                    const std::string kEllipsis = "\xE2\x80\xA6"; // …
+                    float available = clipRight - f.rect.x - f.font->measure(kEllipsis);
+                    std::string text = f.text;
+                    while (!text.empty() && f.font->measure(text) > available) {
+                        text.pop_back();
+                        while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0) == 0x80)
+                            text.pop_back();
+                        if (!text.empty() && static_cast<unsigned char>(text.back()) >= 0xC0)
+                            text.pop_back();
+                    }
+                    item.text = text + kEllipsis;
+                    item.width = f.font->measure(item.text);
+                    cut = true;
+                }
                 push(std::move(item));
 
                 std::string decoration = prop(s, "text-decoration") + " " + prop(s, "text-decoration-line");
@@ -907,6 +893,7 @@ private:
         float opacity;
         bool fixed;
         std::vector<Rect> clips;
+        float containerBottom = 0;
     };
     std::vector<Deferred> m_deferred;
     const LayoutBox* m_painting = nullptr; // the deferred box being painted now
@@ -916,6 +903,8 @@ private:
     };
     std::vector<RoundClip> m_roundClips; // rounded overflow: hidden boxes we're inside
     bool m_inFixed = false;
+    int m_sticky = -1;
+    float m_containerBottom = 1e9f;
     std::vector<Rect> m_clips;
 };
 
@@ -1058,8 +1047,16 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
     auto currentClip = [&] { return Clip { canvas.clipLeft(), canvas.clipTop(), canvas.clipRight(), canvas.clipBottom() }; };
     Clip outer = currentClip();
 
+    // How far the page is scrolled, for position: sticky.
+    float scroll = (fixedOffsetY ? *fixedOffsetY : 0) - pageOffsetY;
+    std::vector<float> stickyShift;
+    for (const StickyGroup& g : list.sticky)
+        stickyShift.push_back(std::clamp(scroll + g.top - g.normalTop, 0.f, std::max(0.f, g.limitBottom - g.height - g.normalTop)));
+
     for (const DisplayItem& item : list.items) {
         float offsetY = item.fixed && fixedOffsetY ? *fixedOffsetY : pageOffsetY;
+        if (item.sticky >= 0 && static_cast<size_t>(item.sticky) < stickyShift.size())
+            offsetY += stickyShift[static_cast<size_t>(item.sticky)];
         if (item.kind == DisplayItem::Kind::PushClip) {
             Clip c = currentClip();
             saved.push_back(c);
@@ -1109,7 +1106,7 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
             break;
         case DisplayItem::Kind::Text:
             if (item.font)
-                item.font->draw(canvas, item.text, item.x + offsetX, item.baseline + offsetY, item.color);
+                item.font->draw(canvas, item.text, item.x + offsetX, item.baseline + offsetY, item.color, item.letterSpacing, item.wordSpacing);
             break;
         case DisplayItem::Kind::Disc:
             canvas.fillCircle(item.x + offsetX, item.y + offsetY, item.width, item.color);

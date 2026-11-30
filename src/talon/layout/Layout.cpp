@@ -306,6 +306,26 @@ std::unique_ptr<LayoutBox> makeBox(const StyledNode& node, bool atomic)
         appendChildren(*box, node);
     }
 
+    // list-style-position: inside puts the marker into the first line.
+    if (!box->anonymous && prop(node.style, "display") == "list-item" && prop(node.style, "list-style-position") == "inside") {
+        std::string type = prop(node.style, "list-style-type");
+        std::string marker = listMarkerText(type.empty() ? "disc" : type, listItemNumber(static_cast<const dom::Element&>(*node.node)));
+        if (!marker.empty()) {
+            if (box->children.empty() || box->children.front()->kind != LayoutBox::Kind::InlineRun) {
+                auto run = std::make_unique<LayoutBox>();
+                run->kind = LayoutBox::Kind::InlineRun;
+                run->style = box->style;
+                box->children.insert(box->children.begin(), std::move(run));
+            }
+            InlineItem item;
+            item.text = marker + "\xC2\xA0"; // marker, then a no-break space
+            item.style = &node.style;
+            item.node = node.node;
+            auto& items = box->children.front()->items;
+            items.insert(items.begin(), std::move(item));
+        }
+    }
+
     // Whitespace between blocks ("</p>\n  <p>") must not create empty lines.
     std::erase_if(box->children, [](const auto& child) {
         return child->kind == LayoutBox::Kind::InlineRun && isOnlyCollapsibleWhitespace(*child);
@@ -716,8 +736,10 @@ private:
     {
         ensureLine();
         bool lineEmpty = m_current.fragments.empty();
-        float space = m_pendingSpace && !lineEmpty ? font.measure(" ") : 0;
-        float width = font.measure(word);
+        float letterSpacing = letterSpacingOf(style, m_ctx.viewport);
+        float space = m_pendingSpace && !lineEmpty ? font.measure(" ") + letterSpacing + wordSpacingOf(style, m_ctx.viewport) : 0;
+        size_t characters = static_cast<size_t>(std::count_if(word.begin(), word.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
+        float width = font.measure(word) + letterSpacing * static_cast<float>(characters);
         if (wrap && !lineEmpty && m_x + space + width > m_lineWidth) {
             finishLine(nullptr, false);
             space = 0;
@@ -1216,8 +1238,63 @@ void layoutPositioned(PositionedContext& pending, const Rect& containingBlock, c
 }
 
 // position: relative shifts a box after layout without moving anything else.
+// The translation part of a CSS transform: translate(), translateX/Y(),
+// translate3d() and pure-translation matrix(). Percentages are of the box.
+std::pair<float, float> transformTranslation(std::string_view value, const Rect& box, float fontSize, const Viewport& vp)
+{
+    float dx = 0, dy = 0;
+    size_t pos = 0;
+    while (pos < value.size()) {
+        size_t open = value.find('(', pos);
+        size_t close = value.find(')', open);
+        if (open == std::string_view::npos || close == std::string_view::npos)
+            break;
+        std::string name = lowercase(trimWhitespace(value.substr(pos, open - pos)));
+        std::vector<std::string> args;
+        std::string current;
+        for (char c : value.substr(open + 1, close - open - 1)) {
+            if (c == ',') {
+                args.push_back(std::string(trimWhitespace(current)));
+                current.clear();
+            } else {
+                current += c;
+            }
+        }
+        args.push_back(std::string(trimWhitespace(current)));
+        auto x = [&](size_t i) { return i < args.size() ? resolveLength(args[i], fontSize, box.width, vp).value_or(0) : 0.f; };
+        auto y = [&](size_t i) { return i < args.size() ? resolveLength(args[i], fontSize, box.height, vp).value_or(0) : 0.f; };
+        if (name == "translate" || name == "translate3d") {
+            dx += x(0);
+            dy += args.size() > 1 ? y(1) : 0;
+        } else if (name == "translatex") {
+            dx += x(0);
+        } else if (name == "translatey") {
+            dy += y(0);
+        } else if (name == "matrix" && args.size() == 6) {
+            float m[6] {};
+            for (size_t i = 0; i < 6; ++i)
+                std::from_chars(args[i].data(), args[i].data() + args[i].size(), m[i]);
+            if (std::abs(m[0] - 1) < 1e-4f && std::abs(m[3] - 1) < 1e-4f && std::abs(m[1]) < 1e-4f && std::abs(m[2]) < 1e-4f) {
+                dx += m[4];
+                dy += m[5];
+            }
+        }
+        // scale(), rotate() and skew() aren't applied yet
+        pos = close + 1;
+    }
+    return { dx, dy };
+}
+
 void applyRelativeOffsets(LayoutBox& box, float containingWidth, const Context& ctx)
 {
+    if (box.kind == LayoutBox::Kind::Block && !box.anonymous) {
+        const std::string& transform = prop(*box.style, "transform");
+        if (!transform.empty() && transform != "none") {
+            auto [dx, dy] = transformTranslation(transform, box.borderBox(), fontSizeOf(*box.style), ctx.viewport);
+            if (dx != 0 || dy != 0)
+                translate(box, dx, dy);
+        }
+    }
     if (box.kind == LayoutBox::Kind::Block && !box.anonymous && prop(*box.style, "position") == "relative") {
         const ComputedStyle& s = *box.style;
         float fs = fontSizeOf(s);
@@ -2718,6 +2795,83 @@ std::string formatRect(const Rect& r)
 FontDescription fontFor(const css::ComputedStyle& style)
 {
     return describeFont(style);
+}
+
+float letterSpacingOf(const css::ComputedStyle& style, const Viewport& viewport)
+{
+    const std::string& v = prop(style, "letter-spacing");
+    return v.empty() || v == "normal" ? 0 : resolveLength(v, fontSizeOf(style), std::nullopt, viewport).value_or(0);
+}
+
+float wordSpacingOf(const css::ComputedStyle& style, const Viewport& viewport)
+{
+    const std::string& v = prop(style, "word-spacing");
+    return v.empty() || v == "normal" ? 0 : resolveLength(v, fontSizeOf(style), std::nullopt, viewport).value_or(0);
+}
+
+std::string listMarkerText(std::string_view type, int n)
+{
+    auto alpha = [](int value, bool upper) {
+        std::string out;
+        while (value > 0) {
+            --value;
+            out.insert(out.begin(), static_cast<char>((upper ? 'A' : 'a') + value % 26));
+            value /= 26;
+        }
+        return out;
+    };
+    auto roman = [](int value, bool upper) {
+        static const std::pair<int, const char*> numerals[] = {
+            { 1000, "m" }, { 900, "cm" }, { 500, "d" }, { 400, "cd" }, { 100, "c" }, { 90, "xc" },
+            { 50, "l" }, { 40, "xl" }, { 10, "x" }, { 9, "ix" }, { 5, "v" }, { 4, "iv" }, { 1, "i" },
+        };
+        std::string out;
+        for (auto [v, text] : numerals) {
+            for (; value >= v; value -= v)
+                out += text;
+        }
+        if (upper) {
+            for (char& c : out)
+                c = static_cast<char>(c - 32);
+        }
+        return out;
+    };
+    if (type == "none")
+        return {};
+    if (type == "disc")
+        return "\xE2\x80\xA2"; // •
+    if (type == "circle")
+        return "\xE2\x97\xA6"; // ◦
+    if (type == "square")
+        return "\xE2\x96\xAA"; // ▪
+    if (type == "lower-alpha" || type == "lower-latin")
+        return alpha(n, false) + ".";
+    if (type == "upper-alpha" || type == "upper-latin")
+        return alpha(n, true) + ".";
+    if (type == "lower-roman")
+        return roman(n, false) + ".";
+    if (type == "upper-roman")
+        return roman(n, true) + ".";
+    return std::to_string(n) + ".";
+}
+
+int listItemNumber(const dom::Element& item)
+{
+    int number = 1;
+    const dom::Node* parent = item.parent();
+    if (!parent)
+        return number;
+    if (parent->isElement()) {
+        if (const std::string* start = static_cast<const dom::Element*>(parent)->getAttribute("start"))
+            std::from_chars(start->data(), start->data() + start->size(), number);
+    }
+    for (const auto& sibling : parent->children()) {
+        if (sibling.get() == &item)
+            break;
+        if (sibling->isElement() && static_cast<const dom::Element&>(*sibling).tagName() == "li")
+            ++number;
+    }
+    return number;
 }
 
 Rect LayoutBox::paddingBox() const

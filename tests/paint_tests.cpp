@@ -33,7 +33,7 @@ public:
     float descent() const override { return m_size * 0.2f; }
     float lineSpacing() const override { return m_size * 1.25f; }
     float size() const override { return m_size; }
-    void draw(gfx::Canvas& canvas, std::string_view text, float x, float baseline, gfx::Color c) const override
+    void draw(gfx::Canvas& canvas, std::string_view text, float x, float baseline, gfx::Color c, float, float) const override
     {
         canvas.fillRect(x, baseline - ascent(), measure(text), ascent(), c);
     }
@@ -283,6 +283,33 @@ int main()
         auto rounded = render(*pageFrom("<body style='margin:0'><div style='width:60px;height:60px;border-radius:50%;background:linear-gradient(#f00,#f00)'></div>", fonts));
         expectEqual("gradients get rounded corners", colorString(rounded.pixel(3, 3)), "255,255,255,255");
         expectEqual("rounded gradient center", colorString(rounded.pixel(30, 30)), "255,0,0,255");
+    }
+
+    // --- text-overflow, sticky ---
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='width:50px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>abcdefghijkl</div>", fonts);
+        std::string shown;
+        for (const auto& item : page->displayList().items)
+            if (item.kind == paint::DisplayItem::Kind::Text)
+                shown = item.text;
+        // The test font is 8px per byte, so "…" (3 bytes of UTF-8) is 24px:
+        // 50px leaves room for 3 letters before it.
+        expectEqual("ellipsis", shown, "abc\xE2\x80\xA6");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='height:300px'>"
+                             "<div style='position:sticky;top:0;height:20px;background:#f00'></div><div style='height:200px'></div></div>"
+                             "<div style='height:1000px'></div>", fonts);
+        auto at = [&](float scroll, int y) {
+            gfx::Canvas canvas(200, 100);
+            canvas.clear(page->displayList().background);
+            paint::rasterize(page->displayList(), canvas, 0, -scroll, 0);
+            return colorString(canvas.pixel(10, y));
+        };
+        expectEqual("sticky before scrolling", at(0, 10), "255,0,0,255");
+        expectEqual("sticky stays at the top", at(150, 10), "255,0,0,255");
+        expectEqual("sticky leaves with its container", at(290, 10), "255,255,255,255");
+        expectEqual("sticky at the container's end", at(270, 5), "255,0,0,255");
     }
 
     // --- Page: links and anchors ---

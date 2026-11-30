@@ -94,6 +94,15 @@ public:
 // The font a computed style asks for.
 FontDescription fontFor(const css::ComputedStyle& style);
 
+// letter-spacing / word-spacing in px (0 for normal).
+float letterSpacingOf(const css::ComputedStyle& style, const Viewport& viewport = {});
+float wordSpacingOf(const css::ComputedStyle& style, const Viewport& viewport = {});
+
+// A list item's marker: "•", "◦", "▪", "3.", "c.", "iv."...; empty for none.
+std::string listMarkerText(std::string_view listStyleType, int number);
+// The number of an <li>: its position in the list, counting from <ol start>.
+int listItemNumber(const dom::Element& item);
+
 // Builds the box tree for a styled document and lays it out.
 std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts,
                                           const ImageSource* images = nullptr);

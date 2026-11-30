@@ -27,7 +27,9 @@ struct DisplayItem {
     const layout::Font* font = nullptr;
     float baseline = 0;
     float x2 = 0, y2 = 0;
-    bool fixed = false; // part of a position: fixed box: doesn't scroll
+    float letterSpacing = 0, wordSpacing = 0; // Text
+    bool fixed = false;
+    int sticky = -1; // index into DisplayList::sticky for position: sticky content // part of a position: fixed box: doesn't scroll
 
     // Image: drawn at (x, y) in tiles of tileWidth x tileHeight, repeated as
     // asked and clipped to the clip rect.
@@ -54,9 +56,19 @@ struct DisplayItem {
 
 // Everything needed to draw a page, in painting order. Built once per
 // layout; scrolling only re-runs rasterize() with a different offset.
+// A position: sticky box: it stays `top` px below the top of the viewport
+// while scrolling, but never leaves its containing block.
+struct StickyGroup {
+    float top = 0;        // the sticky offset
+    float normalTop = 0;  // where the box is without scrolling
+    float height = 0;     // the box's margin box height
+    float limitBottom = 0; // its containing block's bottom
+};
+
 struct DisplayList {
     gfx::Color background { 255, 255, 255, 255 };
     std::vector<DisplayItem> items;
+    std::vector<StickyGroup> sticky;
     float width = 0;
     float height = 0;
 };
