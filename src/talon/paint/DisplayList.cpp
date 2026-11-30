@@ -151,12 +151,55 @@ public:
         m_list.width = margin.width;
         m_list.height = margin.bottom();
         paintBox(root);
+
+        // Positioned boxes paint above the normal flow, lowest z-index first.
+        while (!m_deferred.empty()) {
+            auto batch = std::move(m_deferred);
+            m_deferred.clear();
+            std::stable_sort(batch.begin(), batch.end(), [](const Deferred& a, const Deferred& b) { return a.zIndex < b.zIndex; });
+            for (const Deferred& d : batch) {
+                m_opacity = d.opacity;
+                m_inFixed = d.fixed;
+                for (const Rect& clip : d.clips)
+                    pushClip(clip);
+                m_painting = d.box;
+                paintBox(*d.box);
+                for (size_t i = 0; i < d.clips.size(); ++i)
+                    popClip();
+            }
+        }
     }
 
 private:
     using Rect = layout::Rect;
 
     static uint8_t blendOverWhite(uint8_t c, uint8_t a) { return static_cast<uint8_t>((c * a + 255 * (255 - a)) / 255); }
+
+    void push(DisplayItem item)
+    {
+        item.fixed = m_inFixed;
+        m_list.items.push_back(std::move(item));
+    }
+
+    void pushClip(const Rect& r)
+    {
+        DisplayItem item;
+        item.kind = DisplayItem::Kind::PushClip;
+        item.x = r.x;
+        item.y = r.y;
+        item.width = r.width;
+        item.height = r.height;
+        push(std::move(item));
+        m_clips.push_back(r);
+    }
+
+    void popClip()
+    {
+        DisplayItem item;
+        item.kind = DisplayItem::Kind::PopClip;
+        push(std::move(item));
+        m_clips.pop_back();
+    }
 
     gfx::Color faded(gfx::Color c) const
     {
@@ -176,7 +219,7 @@ private:
         item.width = w;
         item.height = h;
         item.color = color;
-        m_list.items.push_back(std::move(item));
+        push(std::move(item));
     }
 
     void paintBox(const LayoutBox& box)
@@ -192,6 +235,25 @@ private:
         }
 
         const css::ComputedStyle& s = *box.style;
+
+        // Positioned boxes are painted later, on top (see paintRoot).
+        const std::string& position = prop(s, "position");
+        bool positioned = !position.empty() && position != "static";
+        if (positioned && &box != m_painting) {
+            Deferred d { &box, zIndex(s), m_opacity, m_inFixed || box.fixed, {} };
+            // In-flow (relative/sticky) boxes stay inside their ancestors' clips;
+            // absolute ones usually escape them, so drop those clips.
+            if (position == "relative" || position == "sticky")
+                d.clips = m_clips;
+            m_deferred.push_back(std::move(d));
+            return;
+        }
+        if (&box == m_painting)
+            m_painting = nullptr;
+        bool savedFixed = m_inFixed;
+        if (box.fixed)
+            m_inFixed = true;
+
         const std::string& visibility = prop(s, "visibility");
         bool visible = visibility != "hidden" && visibility != "collapse";
         gfx::Color color = parseColor(prop(s, "color")).value_or(kBlack);
@@ -206,6 +268,7 @@ private:
         }
         if (m_opacity <= 0.01f) {
             m_opacity = savedOpacity;
+            m_inFixed = savedFixed;
             return;
         }
 
@@ -253,9 +316,29 @@ private:
                 paintMarker(box, color);
         }
 
+        // overflow other than visible clips the content to the padding box.
+        bool clips = false;
+        for (std::string_view name : { "overflow", "overflow-x", "overflow-y" }) {
+            const std::string& v = prop(s, name);
+            clips = clips || v == "hidden" || v == "clip" || v == "auto" || v == "scroll";
+        }
+        if (clips)
+            pushClip(box.paddingBox());
         for (const auto& child : box.children)
             paintBox(*child);
+        if (clips)
+            popClip();
         m_opacity = savedOpacity;
+        m_inFixed = savedFixed;
+    }
+
+    static int zIndex(const css::ComputedStyle& s)
+    {
+        const std::string& v = prop(s, "z-index");
+        int z = 0;
+        if (!v.empty() && v != "auto")
+            std::from_chars(v.data() + (v[0] == '+' ? 1 : 0), v.data() + v.size(), z);
+        return z;
     }
 
     void addImage(std::shared_ptr<const gfx::Image> image, float x, float y, float w, float h, bool repeatX, bool repeatY, const Rect& clip)
@@ -275,7 +358,7 @@ private:
         item.clipY = clip.y;
         item.clipWidth = clip.width;
         item.clipHeight = clip.height;
-        m_list.items.push_back(std::move(item));
+        push(std::move(item));
     }
 
     void paintBackgroundImage(const LayoutBox& box, std::shared_ptr<const gfx::Image> image)
@@ -384,7 +467,7 @@ private:
                 return;
             }
             item.kind = type == "disc" ? DisplayItem::Kind::Disc : DisplayItem::Kind::Circle;
-            m_list.items.push_back(std::move(item));
+            push(std::move(item));
             return;
         }
 
@@ -410,7 +493,7 @@ private:
         item.baseline = baseline;
         item.y = baseline - font.ascent();
         item.color = faded(color);
-        m_list.items.push_back(std::move(item));
+        push(std::move(item));
     }
 
     void paintLines(const LayoutBox& run)
@@ -439,7 +522,7 @@ private:
                 item.color = faded(color);
                 if (item.color.a == 0)
                     continue;
-                m_list.items.push_back(std::move(item));
+                push(std::move(item));
 
                 std::string decoration = prop(s, "text-decoration") + " " + prop(s, "text-decoration-line");
                 if (decoration.find("none") != std::string::npos && decoration.find("underline") == std::string::npos)
@@ -461,6 +544,18 @@ private:
     const layout::ImageSource* m_images = nullptr;
     const LayoutBox* m_skipBackground = nullptr;
     float m_opacity = 1;
+
+    struct Deferred {
+        const LayoutBox* box;
+        int zIndex;
+        float opacity;
+        bool fixed;
+        std::vector<Rect> clips;
+    };
+    std::vector<Deferred> m_deferred;
+    const LayoutBox* m_painting = nullptr; // the deferred box being painted now
+    bool m_inFixed = false;
+    std::vector<Rect> m_clips;
 };
 
 } // namespace
@@ -516,11 +611,39 @@ void drawImageItem(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, 
 
 } // namespace
 
-void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, float offsetY)
+void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, float pageOffsetY, std::optional<float> fixedOffsetY)
 {
-    auto top = static_cast<float>(canvas.clipTop());
-    auto bottom = static_cast<float>(canvas.clipBottom());
+    struct Clip {
+        int x0, y0, x1, y1;
+    };
+    std::vector<Clip> saved;
+    auto currentClip = [&] { return Clip { canvas.clipLeft(), canvas.clipTop(), canvas.clipRight(), canvas.clipBottom() }; };
+    Clip outer = currentClip();
+
     for (const DisplayItem& item : list.items) {
+        float offsetY = item.fixed && fixedOffsetY ? *fixedOffsetY : pageOffsetY;
+        if (item.kind == DisplayItem::Kind::PushClip) {
+            Clip c = currentClip();
+            saved.push_back(c);
+            int x0 = std::max(c.x0, static_cast<int>(std::floor(item.x + offsetX)));
+            int y0 = std::max(c.y0, static_cast<int>(std::floor(item.y + offsetY)));
+            int x1 = std::min(c.x1, static_cast<int>(std::ceil(item.x + item.width + offsetX)));
+            int y1 = std::min(c.y1, static_cast<int>(std::ceil(item.y + item.height + offsetY)));
+            canvas.setClip(x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0));
+            continue;
+        }
+        if (item.kind == DisplayItem::Kind::PopClip) {
+            Clip c = saved.empty() ? outer : saved.back();
+            if (!saved.empty())
+                saved.pop_back();
+            canvas.setClip(c.x0, c.y0, c.x1 - c.x0, c.y1 - c.y0);
+            continue;
+        }
+
+        auto top = static_cast<float>(canvas.clipTop());
+        auto bottom = static_cast<float>(canvas.clipBottom());
+        if (top >= bottom || canvas.clipLeft() >= canvas.clipRight())
+            continue; // fully clipped
         // Skip anything entirely above or below the visible area.
         float y0 = item.y + offsetY, y1 = y0 + item.height;
         if (item.kind == DisplayItem::Kind::Text && item.font) {
@@ -552,6 +675,9 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
             break;
         case DisplayItem::Kind::Image:
             drawImageItem(item, canvas, offsetX, offsetY);
+            break;
+        case DisplayItem::Kind::PushClip:
+        case DisplayItem::Kind::PopClip:
             break;
         }
     }

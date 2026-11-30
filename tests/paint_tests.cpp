@@ -179,6 +179,43 @@ int main()
         expect("opacity 0.5 halves alpha", faded);
     }
 
+    // --- Positioning, z-index, clipping, fixed ---
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='position:relative;height:20px;background:red'></div>"
+                             "<div style='margin-top:-20px;height:20px;background:blue'></div>", fonts);
+        expectEqual("positioned paints above later content", colorString(render(*page).pixel(5, 5)), "255,0,0,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='position:relative;z-index:2;height:20px;background:red'></div>"
+                             "<div style='position:relative;z-index:1;margin-top:-20px;height:20px;background:blue'></div>", fonts);
+        expectEqual("higher z-index wins", colorString(render(*page).pixel(5, 5)), "255,0,0,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='overflow:hidden;width:10px;height:10px'>"
+                             "<div style='width:100px;height:100px;background:red'></div></div>", fonts);
+        gfx::Canvas canvas = render(*page);
+        expectEqual("inside the clip", colorString(canvas.pixel(5, 5)), "255,0,0,255");
+        expectEqual("outside the clip", colorString(canvas.pixel(50, 5)), "255,255,255,255");
+        expectEqual("below the clip", colorString(canvas.pixel(5, 50)), "255,255,255,255");
+    }
+    {
+        // The classic "visually hidden" pattern used for screen-reader text.
+        auto page = pageFrom("<body style='margin:0'><a href=#main style='position:absolute;width:1px;height:1px;overflow:hidden'>Skip to content</a>", fonts);
+        gfx::Canvas canvas = render(*page);
+        expectEqual("screen-reader text stays hidden", colorString(canvas.pixel(20, 8)), "255,255,255,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='height:1000px'></div>"
+                             "<div style='position:fixed;top:0;left:0;width:20px;height:20px;background:lime'>"
+                             "<a href='/top' style='display:block;height:20px'></a></div>", fonts);
+        gfx::Canvas canvas(200, 100);
+        canvas.clear(page->displayList().background);
+        paint::rasterize(page->displayList(), canvas, 0, -500, 0); // scrolled 500px down
+        expectEqual("fixed box stays on screen", colorString(canvas.pixel(5, 5)), "0,255,0,255");
+        auto link = page->linkAt(5, 505, 500);
+        expectEqual("fixed link clickable while scrolled", link ? link->serialize() : "<none>", "https://test.example/top");
+    }
+
     // --- Page: links and anchors ---
     {
         auto page = pageFrom("<body style='margin:0'><p style='margin:0'>go <a href='/next?x=1'>here</a></p>"

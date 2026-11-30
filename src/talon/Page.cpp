@@ -141,15 +141,19 @@ bool contains(const layout::Rect& r, float x, float y)
 }
 
 // The deepest DOM node painted at (x, y): text fragments first, then boxes.
-const dom::Node* hitTest(const layout::LayoutBox& box, float x, float y)
+const dom::Node* hitTest(const layout::LayoutBox& box, float x, float y, float scrollY)
 {
+    if (box.fixed) { // laid out in viewport coordinates
+        y -= scrollY;
+        scrollY = 0;
+    }
     if (box.kind == layout::LayoutBox::Kind::InlineRun) {
         for (const auto& line : box.lines) {
             for (const auto& f : line.fragments) {
                 if (!contains(f.rect, x, y))
                     continue;
                 if (f.box) {
-                    if (auto inner = hitTest(*f.box, x, y))
+                    if (auto inner = hitTest(*f.box, x, y, scrollY))
                         return inner;
                 }
                 return f.node;
@@ -157,9 +161,14 @@ const dom::Node* hitTest(const layout::LayoutBox& box, float x, float y)
         }
         return nullptr;
     }
-    for (auto it = box.children.rbegin(); it != box.children.rend(); ++it) {
-        if (auto inner = hitTest(**it, x, y))
-            return inner;
+    // Positioned boxes paint on top, so they're hit first.
+    for (bool positionedPass : { true, false }) {
+        for (auto it = box.children.rbegin(); it != box.children.rend(); ++it) {
+            if ((*it)->outOfFlow != positionedPass)
+                continue;
+            if (auto inner = hitTest(**it, x, y, scrollY))
+                return inner;
+        }
     }
     return contains(box.borderBox(), x, y) && box.styled ? box.styled->node : nullptr;
 }
@@ -454,11 +463,11 @@ void Page::setViewport(const layout::Viewport& viewport)
     relayout();
 }
 
-std::optional<net::URL> Page::linkAt(float x, float y) const
+std::optional<net::URL> Page::linkAt(float x, float y, float scrollY) const
 {
     if (!m_layout)
         return std::nullopt;
-    for (const dom::Node* node = hitTest(*m_layout, x, y); node; node = node->parent()) {
+    for (const dom::Node* node = hitTest(*m_layout, x, y, scrollY); node; node = node->parent()) {
         if (!node->isElement())
             continue;
         const auto& element = static_cast<const dom::Element&>(*node);

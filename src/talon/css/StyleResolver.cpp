@@ -345,6 +345,14 @@ void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std
         setBorderSide(style, std::string_view(name).substr(7), value);
     } else if (name == "font") {
         setFont(style, value);
+    } else if (name == "inset") {
+        auto v = splitValue(value);
+        if (!v.empty() && v.size() <= 4) {
+            style["top"] = v[0];
+            style["right"] = v.size() > 1 ? v[1] : v[0];
+            style["bottom"] = v.size() > 2 ? v[2] : v[0];
+            style["left"] = v.size() > 3 ? v[3] : (v.size() > 1 ? v[1] : v[0]);
+        }
     } else if (name == "flex") {
         // flex: none | auto | <grow> [<shrink>] [<basis>]
         auto parts = splitValue(value);

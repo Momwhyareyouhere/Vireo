@@ -62,6 +62,8 @@ public:
     bool atomic = false;                       // inline-block, table-cell, replaced inline
     bool replaced = false;                     // img, input, svg, ... (no laid-out children)
     bool anonymous = false;                    // a wrapper box with no element (e.g. text in a flex container)
+    bool outOfFlow = false;                    // position: absolute or fixed
+    bool fixed = false;                        // position: fixed (stays put when scrolling)
 
     Rect content;
     Edges margin, border, padding;

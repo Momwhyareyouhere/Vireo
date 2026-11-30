@@ -325,5 +325,50 @@ int main()
     expectEqual("floated inline element is a block",
                 borderBoxOf("<p><span id=f style='float:right;width:50px'>x</span>text</p>", "body,p{margin:0}", "f"), "750,0 50x20");
 
+    // --- Positioning ---
+    const char* posReset = "body{margin:0}";
+    {
+        auto page = load("<div id=a style='position:relative;top:10px;left:5px;height:20px'></div><div id=b style='height:5px'></div>", posReset);
+        expectEqual("relative shifts the box", rect(findBox(*page->root, "a")->borderBox()), "5,10 800x20");
+        expectEqual("relative doesn't move siblings", rect(findBox(*page->root, "b")->borderBox()), "0,20 800x5");
+    }
+    expectEqual("relative with right/bottom",
+                borderBoxOf("<div id=a style='position:relative;right:5px;bottom:3px;height:20px'></div>", posReset, "a"), "-5,-3 800x20");
+    const char* box100 = "<div style='position:relative;height:100px;padding:10px'>";
+    expectEqual("absolute against the padding box",
+                borderBoxOf(std::string(box100) + "<div id=a style='position:absolute;top:5px;left:7px;width:20px;height:10px'></div></div>", posReset, "a"), "7,5 20x10");
+    expectEqual("absolute right/bottom",
+                borderBoxOf(std::string(box100) + "<div id=a style='position:absolute;right:0;bottom:0;width:20px;height:10px'></div></div>", posReset, "a"), "780,110 20x10");
+    expectEqual("absolute takes no space",
+                borderBoxOf(std::string(box100) + "<div style='position:absolute;height:50px;width:5px'></div><div id=b style='height:5px'></div></div>", posReset, "b"), "10,10 780x5");
+    expectEqual("left + right stretch",
+                borderBoxOf(std::string(box100) + "<div id=a style='position:absolute;left:10px;right:10px;height:5px'></div></div>", posReset, "a"), "10,10 780x5"); // no top: static y
+    expectEqual("inset: 0 fills the containing block",
+                borderBoxOf(std::string(box100) + "<div id=a style='position:absolute;inset:0'></div></div>", posReset, "a"), "0,0 800x120");
+    expectEqual("margin: auto centers",
+                borderBoxOf(std::string(box100) + "<div id=a style='position:absolute;left:0;right:0;width:100px;height:5px;margin:0 auto'></div></div>", posReset, "a"), "350,10 100x5");
+    expectEqual("absolute shrinks to fit",
+                borderBoxOf(std::string(box100) + "<div id=a style='position:absolute;top:0;left:0'>abc</div></div>", posReset, "a"), "0,0 24x20");
+    expectEqual("percent insets",
+                borderBoxOf(std::string(box100) + "<div id=a style='position:absolute;left:50%;top:50%;width:10px;height:10px'></div></div>", posReset, "a"), "400,60 10x10");
+    expectEqual("static position without insets",
+                borderBoxOf("<div style='position:relative'><div style='height:30px'></div><div id=a style='position:absolute;width:5px;height:5px'></div></div>", posReset, "a"), "0,30 5x5");
+    expectEqual("no positioned ancestor: the viewport",
+                borderBoxOf("<div><div id=a style='position:absolute;bottom:0;left:0;width:10px;height:10px'></div></div>", posReset, "a"), "0,590 10x10");
+    expectEqual("nearest positioned ancestor wins",
+                borderBoxOf("<div style='position:relative;margin-top:50px'><div><div id=a style='position:absolute;top:0;left:0;width:1px;height:1px'></div></div></div>", posReset, "a"), "0,50 1x1");
+    {
+        auto page = load("<div style='position:relative;margin-top:50px'><div id=a style='position:fixed;top:0;right:0;width:10px;height:10px'></div></div>", posReset);
+        auto a = findBox(*page->root, "a");
+        expectEqual("fixed uses the viewport", rect(a->borderBox()), "790,0 10x10");
+        expect("fixed is flagged", a->fixed);
+    }
+    expectEqual("absolute child isn't a flex item",
+                borderBoxOf("<div style='display:flex;position:relative'><div style='position:absolute;width:50px'></div><div id=b style='width:10px'></div></div>", posReset, "b"), "0,0 10x0");
+    expectEqual("absolute inside a relative flex item",
+                borderBoxOf("<div style='display:flex'><div style='width:100px'></div><div style='position:relative;width:100px;height:10px'><span id=a style='position:absolute;left:5px;top:2px'>x</span></div></div>", posReset, "a"), "105,2 8x20");
+    expectEqual("relative moves its absolute children too",
+                borderBoxOf("<div style='position:relative;left:20px;height:10px'><div id=a style='position:absolute;left:0;top:0;width:5px;height:5px'></div></div>", posReset, "a"), "20,0 5x5");
+
     return test::summary("layout");
 }

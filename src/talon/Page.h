@@ -64,8 +64,9 @@ public:
     float contentHeight() const { return m_displayList.height; }
     const Timings& timings() const { return m_timings; }
 
-    // The link under page point (x, y), if any.
-    std::optional<net::URL> linkAt(float x, float y) const;
+    // The link under page point (x, y), if any. `scrollY` is how far the page
+    // is scrolled, for position: fixed boxes, which don't move.
+    std::optional<net::URL> linkAt(float x, float y, float scrollY = 0) const;
 
     // Where to scroll for "#fragment": the element with that id (or <a name>).
     std::optional<float> anchorPosition(std::string_view fragment) const;

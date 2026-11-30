@@ -17,10 +17,13 @@ namespace {
 
 constexpr float kInfinity = std::numeric_limits<float>::infinity();
 
+struct PositionedContext;
+
 struct Context {
     FontProvider& fonts;
     Viewport viewport;
     const ImageSource* images = nullptr;
+    PositionedContext* fixedRoot = nullptr; // the root's pending boxes; position: fixed goes here
 };
 
 // ---------------------------------------------------------------------------
@@ -165,15 +168,21 @@ bool isFlexContainer(const ComputedStyle& style)
     return display == "flex" || display == "inline-flex";
 }
 
+bool isOutOfFlow(const ComputedStyle& style)
+{
+    const std::string& position = prop(style, "position");
+    return position == "absolute" || position == "fixed";
+}
+
 bool isFloating(const ComputedStyle& style)
 {
     const std::string& f = prop(style, "float");
-    return f == "left" || f == "right";
+    return (f == "left" || f == "right") && !isOutOfFlow(style);
 }
 
 DisplayKind classify(const StyledNode& node)
 {
-    if (isFloating(node.style))
+    if (isOutOfFlow(node.style) || isFloating(node.style))
         return DisplayKind::Block; // floats are always block boxes
     std::string display = prop(node.style, "display");
     if (display.empty())
@@ -289,6 +298,8 @@ std::unique_ptr<LayoutBox> makeBox(const StyledNode& node, bool atomic)
     box->style = &node.style;
     box->atomic = atomic;
     box->replaced = isReplaced(tagOf(node));
+    box->outOfFlow = isOutOfFlow(node.style);
+    box->fixed = prop(node.style, "position") == "fixed";
     if (box->replaced) {
         // no children
     } else if (isFlexContainer(node.style)) {
@@ -507,11 +518,35 @@ struct FloatContext {
     }
 };
 
+// Absolutely positioned boxes waiting for their containing block to finish
+// its layout, with the "static position" they'd have had in the flow.
+struct PositionedContext {
+    struct Pending {
+        LayoutBox* box;
+        float staticX, staticY;
+    };
+    std::vector<Pending> boxes;
+
+    void add(LayoutBox* box, float x, float y)
+    {
+        for (Pending& p : boxes) {
+            if (p.box == box) { // laid out again (e.g. a flex measuring pass)
+                p.staticX = x;
+                p.staticY = y;
+                return;
+            }
+        }
+        boxes.push_back({ box, x, y });
+    }
+};
+
 struct BlockConstraints {
-    std::optional<float> width;     // forced content width (flex items)
-    std::optional<float> height;    // forced content height (flex items)
-    bool shrinkToFit = false;       // inline-blocks, floats
-    FloatContext* floats = nullptr; // the enclosing block formatting context
+    std::optional<float> width;              // forced content width (flex items, absolute boxes)
+    std::optional<float> height;             // forced content height
+    bool shrinkToFit = false;                // inline-blocks, floats, absolute boxes
+    bool root = false;                       // the root element
+    FloatContext* floats = nullptr;          // the enclosing block formatting context
+    PositionedContext* positioned = nullptr; // the nearest positioned ancestor's pending boxes
 };
 
 void layoutBlock(LayoutBox& box, float containingX, float borderTop, float containingWidth, const Context& ctx, const BlockConstraints& constraints);
@@ -817,6 +852,8 @@ float intrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum, bool useO
 
     float widest = 0, total = 0;
     for (auto& child : box.children) {
+        if (child->outOfFlow)
+            continue;
         float w;
         if (child->kind == LayoutBox::Kind::InlineRun) {
             w = intrinsicWidth(*child, ctx, minimum);
@@ -870,7 +907,8 @@ bool establishesFormattingContext(const LayoutBox& box, const BlockConstraints& 
         || display == "table-cell" || display == "grid" || display == "inline-grid";
 }
 
-float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> definiteHeight);
+float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> definiteHeight, PositionedContext* positioned);
+void layoutPositioned(PositionedContext& pending, const Rect& containingBlock, const Context& ctx);
 void layoutFloat(LayoutBox& box, FloatContext& floats, float y, float containingX, float containingWidth, const Context& ctx);
 
 void layoutBlock(LayoutBox& box, float containingX, float borderTop, float containingWidth, const Context& ctx, const BlockConstraints& constraints)
@@ -932,6 +970,14 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
     FloatContext ownFloats;
     FloatContext* floats = establishesFormattingContext(box, constraints) ? &ownFloats : constraints.floats;
 
+    // A positioned box is the containing block for absolute descendants.
+    const std::string& position = box.anonymous ? prop(s, "") : prop(s, "position");
+    bool positionedBox = !position.empty() && position != "static";
+    PositionedContext ownPositioned;
+    PositionedContext* positioned = constraints.root ? ctx.fixedRoot
+        : (positionedBox || !constraints.positioned) ? &ownPositioned
+                                                     : constraints.positioned;
+
     float contentHeight = 0;
     if (intrinsic) {
         contentHeight = intrinsic->height;
@@ -944,7 +990,7 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
             if (auto h = resolveLength(prop(s, "height"), fs, std::nullopt, ctx.viewport))
                 definite = borderBoxSizing ? std::max(0.f, *h - extrasY) : *h;
         }
-        contentHeight = layoutFlex(box, ctx, definite);
+        contentHeight = layoutFlex(box, ctx, definite, positioned);
     } else {
         // Children, top to bottom. Adjacent sibling margins collapse; floats
         // are taken out of the flow and placed at the side.
@@ -957,6 +1003,11 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
                 child->content = { box.content.x, cursor, width, 0 };
                 layoutInline(*child, ctx, floats);
                 cursor = child->content.bottom();
+                continue;
+            }
+            if (child->outOfFlow) {
+                PositionedContext* target = child->fixed && ctx.fixedRoot ? ctx.fixedRoot : positioned;
+                target->add(child.get(), box.content.x, cursor + pendingMargin);
                 continue;
             }
             if (!child->anonymous && isFloating(*child->style)) {
@@ -979,6 +1030,7 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
 
             BlockConstraints childConstraints;
             childConstraints.floats = floats;
+            childConstraints.positioned = positioned;
             float childX = box.content.x, childWidth = width;
             // A new formatting context sits beside floats instead of under them.
             if (!floats->floats.empty() && establishesFormattingContext(*child, childConstraints)) {
@@ -1011,6 +1063,109 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
             contentHeight = std::max(contentHeight, borderBoxSizing ? *minHeight - extrasY : *minHeight);
     }
     box.content.height = std::max(0.f, contentHeight);
+
+    // Now that this box's size is known, place the absolute boxes it contains.
+    if ((positioned == &ownPositioned || constraints.root) && positioned && !positioned->boxes.empty()) {
+        Rect containingBlock = constraints.root ? Rect { 0, 0, ctx.viewport.width, ctx.viewport.height } : box.paddingBox();
+        layoutPositioned(*positioned, containingBlock, ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Positioning
+// ---------------------------------------------------------------------------
+
+// Lays out absolute/fixed boxes against their containing block (CSS 2
+// section 10.3.7 / 10.6.4, simplified).
+void layoutPositioned(PositionedContext& pending, const Rect& containingBlock, const Context& ctx)
+{
+    for (const auto& p : pending.boxes) {
+        LayoutBox& b = *p.box;
+        // Fixed boxes are always placed against the viewport.
+        Rect cb = b.fixed ? Rect { 0, 0, ctx.viewport.width, ctx.viewport.height } : containingBlock;
+        resolveEdges(b, cb.width, ctx);
+        const ComputedStyle& s = *b.style;
+        float fs = fontSizeOf(s);
+        auto length = [&](std::string_view name, float base) { return resolveLength(prop(s, name), fs, base, ctx.viewport); };
+        auto left = length("left", cb.width), right = length("right", cb.width);
+        auto top = length("top", cb.height), bottom = length("bottom", cb.height);
+
+        float edgesX = b.border.left + b.border.right + b.padding.left + b.padding.right;
+        float edgesY = b.border.top + b.border.bottom + b.padding.top + b.padding.bottom;
+        bool borderBoxSizing = prop(s, "box-sizing") == "border-box";
+        auto width = length("width", cb.width);
+        auto height = length("height", cb.height);
+        if (width && borderBoxSizing)
+            width = std::max(0.f, *width - edgesX);
+        if (height && borderBoxSizing)
+            height = std::max(0.f, *height - edgesY);
+
+        BlockConstraints constraints;
+        if (b.replaced) {
+            // images keep their own sizing rules
+        } else if (width) {
+            constraints.width = *width;
+        } else if (left && right) {
+            constraints.width = std::max(0.f, cb.width - *left - *right - b.margin.left - b.margin.right - edgesX);
+        } else {
+            constraints.shrinkToFit = true;
+        }
+        if (!b.replaced) {
+            if (height)
+                constraints.height = *height;
+            else if (top && bottom)
+                constraints.height = std::max(0.f, cb.height - *top - *bottom - b.margin.top - b.margin.bottom - edgesY);
+        }
+        layoutBlock(b, 0, b.margin.top, cb.width, ctx, constraints);
+        Rect margin = b.marginBox();
+
+        // left: 0; right: 0; margin: auto centers a box with a width.
+        float x;
+        if (left && right && prop(s, "margin-left") == "auto" && prop(s, "margin-right") == "auto")
+            x = cb.x + *left + std::max(0.f, cb.width - *left - *right - margin.width) / 2;
+        else if (left)
+            x = cb.x + *left;
+        else if (right)
+            x = cb.right() - *right - margin.width;
+        else
+            x = p.staticX;
+
+        float y;
+        if (top && bottom && prop(s, "margin-top") == "auto" && prop(s, "margin-bottom") == "auto")
+            y = cb.y + *top + std::max(0.f, cb.height - *top - *bottom - margin.height) / 2;
+        else if (top)
+            y = cb.y + *top;
+        else if (bottom)
+            y = cb.bottom() - *bottom - margin.height;
+        else
+            y = p.staticY;
+
+        translate(b, x - margin.x, y - margin.y);
+    }
+}
+
+// position: relative shifts a box after layout without moving anything else.
+void applyRelativeOffsets(LayoutBox& box, float containingWidth, const Context& ctx)
+{
+    if (box.kind == LayoutBox::Kind::Block && !box.anonymous && prop(*box.style, "position") == "relative") {
+        const ComputedStyle& s = *box.style;
+        float fs = fontSizeOf(s);
+        auto length = [&](std::string_view name, std::optional<float> base) { return resolveLength(prop(s, name), fs, base, ctx.viewport); };
+        auto left = length("left", containingWidth), right = length("right", containingWidth);
+        auto top = length("top", std::nullopt), bottom = length("bottom", std::nullopt);
+        float dx = left ? *left : (right ? -*right : 0);
+        float dy = top ? *top : (bottom ? -*bottom : 0);
+        if (dx != 0 || dy != 0)
+            translate(box, dx, dy);
+    }
+    for (auto& child : box.children)
+        applyRelativeOffsets(*child, box.content.width, ctx);
+    for (auto& line : box.lines) {
+        for (auto& f : line.fragments) {
+            if (f.box)
+                applyRelativeOffsets(*f.box, box.content.width, ctx);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,7 +1234,7 @@ struct FlexItem {
 
 // Lays out a flex container's items (box.content x/y/width are set) and
 // returns the container's content height.
-float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> definiteHeight)
+float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> definiteHeight, PositionedContext* positioned)
 {
     const ComputedStyle& s = *box.style;
     float fs = fontSizeOf(s);
@@ -1111,6 +1266,10 @@ float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> defini
 
     std::vector<FlexItem> items;
     for (auto& child : box.children) {
+        if (child->outOfFlow) {
+            (child->fixed && ctx.fixedRoot ? ctx.fixedRoot : positioned)->add(child.get(), box.content.x, box.content.y);
+            continue;
+        }
         LayoutBox& c = *child;
         resolveEdges(c, containerWidth, ctx);
         FlexItem item;
@@ -1141,6 +1300,7 @@ float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> defini
         BlockConstraints constraints;
         constraints.width = width;
         constraints.height = height;
+        constraints.positioned = positioned;
         layoutBlock(*item.box, 0, item.box->margin.top, containerWidth, ctx, constraints);
     };
 
@@ -1428,10 +1588,14 @@ const dom::Element* LayoutBox::element() const
 std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts,
                                           const ImageSource* images)
 {
-    Context ctx { fonts, viewport, images };
+    PositionedContext rootPositioned; // the initial containing block's pending boxes
+    Context ctx { fonts, viewport, images, &rootPositioned };
     auto box = makeBox(root, false);
     resolveEdges(*box, viewport.width, ctx);
-    layoutBlock(*box, 0, box->margin.top, viewport.width, ctx, {});
+    BlockConstraints constraints;
+    constraints.root = true;
+    layoutBlock(*box, 0, box->margin.top, viewport.width, ctx, constraints);
+    applyRelativeOffsets(*box, viewport.width, ctx);
     return box;
 }
 

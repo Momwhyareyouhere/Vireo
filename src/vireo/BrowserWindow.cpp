@@ -685,7 +685,7 @@ private:
         std::string hover;
         SDL_Cursor* cursor = m_arrowCursor;
         if (y >= kToolbarHeight && m_page) {
-            if (auto link = m_page->linkAt(x, y - kToolbarHeight + m_scrollY)) {
+            if (auto link = m_page->linkAt(x, y - kToolbarHeight + m_scrollY, m_scrollY)) {
                 hover = link->serialize();
                 cursor = m_handCursor;
             }
@@ -725,7 +725,7 @@ private:
         }
         stopEditing();
         if (m_page) {
-            if (auto link = m_page->linkAt(x, y - kToolbarHeight + m_scrollY))
+            if (auto link = m_page->linkAt(x, y - kToolbarHeight + m_scrollY, m_scrollY))
                 followLink(*link);
         }
     }
@@ -756,7 +756,8 @@ private:
         m_canvas.setClip(0, kToolbarHeight, width, height - kToolbarHeight);
         if (m_page) {
             m_canvas.fillRect(0, kToolbarHeight, static_cast<float>(width), static_cast<float>(height - kToolbarHeight), m_page->displayList().background);
-            talon::paint::rasterize(m_page->displayList(), m_canvas, 0, static_cast<float>(kToolbarHeight) - m_scrollY);
+            talon::paint::rasterize(m_page->displayList(), m_canvas, 0, static_cast<float>(kToolbarHeight) - m_scrollY,
+                                    static_cast<float>(kToolbarHeight));
         }
         drawScrollbar();
         drawStatus();
