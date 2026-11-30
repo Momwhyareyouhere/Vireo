@@ -157,6 +157,26 @@ void Canvas::drawMask(int x, int y, const uint8_t* mask, int width, int height, 
     }
 }
 
+void Canvas::drawImage(const Image& image, int x, int y)
+{
+    int startCol = std::max(0, m_clipX0 - x);
+    int endCol = std::min(image.width, m_clipX1 - x);
+    int startRow = std::max(0, m_clipY0 - y);
+    int endRow = std::min(image.height, m_clipY1 - y);
+    for (int row = startRow; row < endRow; ++row) {
+        const uint32_t* src = &image.pixels[static_cast<size_t>(row) * image.width];
+        uint32_t* dst = &m_pixels[static_cast<size_t>(y + row) * m_width + x];
+        for (int col = startCol; col < endCol; ++col) {
+            uint32_t p = src[col];
+            unsigned a = p >> 24;
+            if (a == 255)
+                dst[col] = p;
+            else if (a > 0)
+                blend(x + col, y + row, { uint8_t(p >> 16), uint8_t(p >> 8), uint8_t(p), uint8_t(a) }, 255);
+        }
+    }
+}
+
 bool Canvas::writePng(const std::string& path) const
 {
     auto appendU32 = [](std::string& out, uint32_t v) {

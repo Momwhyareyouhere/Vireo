@@ -13,7 +13,7 @@ src/talon/     the engine (no UI, no platform code)
   text/        character encodings (UTF-8, windows-1252)
   css/         CSS parser, selector matching, cascade, default stylesheet
   layout/      box tree, block & inline layout, line breaking, fonts (FreeType + fontconfig)
-  gfx/         software canvas: rects, anti-aliased shapes and glyphs, PNG output
+  gfx/         software canvas, image decoding (PNG/JPEG/GIF/WebP) and scaling, PNG output
   paint/       CSS colors, display list, rasterizer
   Page.*       the pipeline: load → parse → style → layout → display list, hit testing
 src/vireo/     the browser window (SDL3): toolbar, address bar, scrolling, links, history
@@ -23,8 +23,9 @@ tests/         engine tests and sample pages
 
 ## Build
 
-Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType, fontconfig and SDL3
-(`pacman -S cmake openssl zlib freetype2 fontconfig sdl3`).
+Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType, fontconfig, SDL3, libpng,
+libjpeg-turbo, giflib and libwebp
+(`pacman -S cmake openssl zlib freetype2 fontconfig sdl3 libpng libjpeg-turbo giflib libwebp`).
 
 ```sh
 cmake -B build -G Ninja
@@ -54,9 +55,12 @@ ctest --test-dir build                        # run tests
 5. **Paint + window** ✅ backgrounds, borders, text, underlines, list markers, opacity;
    SDL3 window with address bar (URLs, files or web search), back/forward/reload,
    scrolling, link clicks, #anchors, hover status, keyboard shortcuts
-6. **Browser UI**: tabs, non-blocking loading, config file, find in page
-7. **Speed & polish**: images, forms, caching, profiling
-8. **JavaScript**: much later
+6. **Images** ✅ PNG, JPEG, GIF, WebP and data: URLs; natural sizes and aspect ratios;
+   background-image with repeat, position and size (cover/contain); parallel loading
+   of images and stylesheets
+7. **Browser UI**: tabs, non-blocking loading, config file, find in page
+8. **Speed & polish**: forms, caching, profiling
+9. **JavaScript**: much later
 
 ### Known gaps
 
@@ -66,7 +70,7 @@ Brotli, or data: URLs yet. Encodings beyond UTF-8 and windows-1252.
 CSS: :nth-child/:is/:where/:has, @import, calc(), units other than for font-size
 (resolved at layout), Bloom-filtered descendant matching, parallel stylesheet loading.
 
-Paint: images, background images, CSS masks, rounded corners, shadows, z-index.
+Paint: SVG images, animated GIFs, gradients, partial opacity on images, CSS masks, rounded corners, shadows, z-index.
 
 Layout: floats, absolute/fixed positioning, flexbox, grid, real tables, parent/child
 margin collapsing, list markers, text shaping (HarfBuzz), font fallback for missing glyphs.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -10,7 +11,7 @@ namespace talon::paint {
 
 // One drawing command, in page coordinates.
 struct DisplayItem {
-    enum class Kind { Rect, Text, Disc, Circle };
+    enum class Kind { Rect, Text, Disc, Circle, Image };
 
     Kind kind = Kind::Rect;
     float x = 0, y = 0, width = 0, height = 0; // Disc/Circle: center (x, y), radius = width, stroke = height
@@ -18,6 +19,14 @@ struct DisplayItem {
     std::string text;
     const layout::Font* font = nullptr;
     float baseline = 0;
+
+    // Image: drawn at (x, y) in tiles of tileWidth x tileHeight, repeated as
+    // asked and clipped to the clip rect.
+    std::shared_ptr<const gfx::Image> image;
+    mutable std::shared_ptr<const gfx::Image> scaled; // cache of `image` at tile size
+    float tileWidth = 0, tileHeight = 0;
+    bool repeatX = false, repeatY = false;
+    float clipX = 0, clipY = 0, clipWidth = 0, clipHeight = 0;
 };
 
 // Everything needed to draw a page, in painting order. Built once per
@@ -29,7 +38,7 @@ struct DisplayList {
     float height = 0;
 };
 
-DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts);
+DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts, const layout::ImageSource* images = nullptr);
 
 // Draws the list onto `canvas`, with page point (0, 0) at (offsetX, offsetY).
 void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, float offsetY);

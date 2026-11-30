@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,5 +50,12 @@ struct Stylesheet {
 Stylesheet parseStylesheet(std::string_view css, int viewportWidth = 1280);
 std::vector<Declaration> parseDeclarations(std::string_view block);
 std::optional<Selector> parseSelector(std::string_view text);
+
+// The URL inside a CSS url(...) value, if `value` is one.
+std::optional<std::string> cssUrl(std::string_view value);
+
+// Rewrites every url(...) in the sheet with `resolve` (e.g. to make URLs in
+// an external stylesheet absolute relative to that stylesheet).
+void rewriteUrls(Stylesheet& sheet, const std::function<std::string(std::string_view)>& resolve);
 
 } // namespace talon::css

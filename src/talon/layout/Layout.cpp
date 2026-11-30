@@ -20,6 +20,7 @@ constexpr float kInfinity = std::numeric_limits<float>::infinity();
 struct Context {
     FontProvider& fonts;
     Viewport viewport;
+    const ImageSource* images = nullptr;
 };
 
 // ---------------------------------------------------------------------------
@@ -300,24 +301,31 @@ float numericAttribute(const dom::Element* element, std::string_view name)
     return number;
 }
 
-// Size of a replaced element's content box.
-std::pair<float, float> intrinsicSize(const LayoutBox& box, float containingWidth, const Context& ctx)
+struct Intrinsic {
+    float width = 0, height = 0;
+    std::optional<float> ratio; // width / height
+    bool autoHeight = false;    // height follows the ratio if the width changes
+};
+
+// Size of a replaced element's content box, from CSS, the width/height
+// attributes, the image's natural size or a default, keeping aspect ratio.
+Intrinsic intrinsicSize(const LayoutBox& box, float containingWidth, const Context& ctx)
 {
     const ComputedStyle& s = *box.style;
     const dom::Element* element = box.element();
     const std::string& tag = element->tagName();
     float fs = fontSizeOf(s);
     std::optional<float> base = std::isfinite(containingWidth) ? std::optional<float>(containingWidth) : std::nullopt;
-    auto width = resolveLength(prop(s, "width"), fs, base, ctx.viewport);
-    auto height = resolveLength(prop(s, "height"), fs, std::nullopt, ctx.viewport);
-    if (width && prop(s, "box-sizing") == "border-box")
-        width = std::max(0.f, *width - box.padding.left - box.padding.right - box.border.left - box.border.right);
-    if (height && prop(s, "box-sizing") == "border-box")
-        height = std::max(0.f, *height - box.padding.top - box.padding.bottom - box.border.top - box.border.bottom);
+    auto cssWidth = resolveLength(prop(s, "width"), fs, base, ctx.viewport);
+    auto cssHeight = resolveLength(prop(s, "height"), fs, std::nullopt, ctx.viewport);
+    if (cssWidth && prop(s, "box-sizing") == "border-box")
+        cssWidth = std::max(0.f, *cssWidth - box.padding.left - box.padding.right - box.border.left - box.border.right);
+    if (cssHeight && prop(s, "box-sizing") == "border-box")
+        cssHeight = std::max(0.f, *cssHeight - box.padding.top - box.padding.bottom - box.border.top - box.border.bottom);
 
     float defaultWidth = 300, defaultHeight = 150; // video, iframe, canvas, svg...
     if (tag == "img") {
-        defaultWidth = defaultHeight = 0; // until images are loaded
+        defaultWidth = defaultHeight = 0;
     } else if (tag == "input") {
         const std::string* type = element->getAttribute("type");
         std::string t = type ? lowercase(*type) : "text";
@@ -337,11 +345,42 @@ std::pair<float, float> intrinsicSize(const LayoutBox& box, float containingWidt
         defaultHeight = std::round(fs * 1.4f);
     }
 
-    float attributeWidth = numericAttribute(element, "width");
-    float attributeHeight = numericAttribute(element, "height");
-    float w = width.value_or(attributeWidth >= 0 ? attributeWidth : defaultWidth);
-    float h = height.value_or(attributeHeight >= 0 ? attributeHeight : defaultHeight);
-    return { w, h };
+    auto attribute = [&](std::string_view name) -> std::optional<float> {
+        float v = numericAttribute(element, name);
+        return v >= 0 ? std::optional<float>(v) : std::nullopt;
+    };
+    std::optional<float> naturalWidth, naturalHeight;
+    if (tag == "img" && ctx.images) {
+        if (auto image = ctx.images->image(*element)) {
+            naturalWidth = static_cast<float>(image->width);
+            naturalHeight = static_cast<float>(image->height);
+        }
+    }
+    auto attrWidth = attribute("width"), attrHeight = attribute("height");
+
+    Intrinsic result;
+    if (naturalWidth && naturalHeight && *naturalHeight > 0)
+        result.ratio = *naturalWidth / *naturalHeight;
+    else if (attrWidth && attrHeight && *attrHeight > 0)
+        result.ratio = *attrWidth / *attrHeight;
+
+    // "height: auto" in CSS beats the height attribute (responsive images).
+    std::optional<float> w = cssWidth ? cssWidth : (prop(s, "width") == "auto" ? std::nullopt : attrWidth);
+    std::optional<float> h = cssHeight ? cssHeight : (prop(s, "height") == "auto" ? std::nullopt : attrHeight);
+
+    if (!w && !h) {
+        w = naturalWidth.value_or(defaultWidth);
+        h = naturalHeight.value_or(defaultHeight);
+        result.autoHeight = true;
+    } else if (!w) {
+        w = result.ratio ? *h * *result.ratio : naturalWidth.value_or(defaultWidth);
+    } else if (!h) {
+        h = result.ratio ? *w / *result.ratio : naturalHeight.value_or(defaultHeight);
+        result.autoHeight = true;
+    }
+    result.width = *w;
+    result.height = *h;
+    return result;
 }
 
 float collapseMargins(float a, float b)
@@ -626,7 +665,7 @@ float maxContentWidth(LayoutBox& box, const Context& ctx)
         return widest;
     }
     if (box.replaced)
-        return intrinsicSize(box, kInfinity, ctx).first;
+        return intrinsicSize(box, kInfinity, ctx).width;
 
     float fs = fontSizeOf(*box.style);
     if (auto width = resolveLength(prop(*box.style, "width"), fs, std::nullopt, ctx.viewport)) {
@@ -668,10 +707,10 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
         specified = std::max(0.f, *specified - extrasX);
 
     float width;
-    std::optional<std::pair<float, float>> intrinsic;
+    std::optional<Intrinsic> intrinsic;
     if (box.replaced) {
         intrinsic = intrinsicSize(box, containingWidth, ctx);
-        width = intrinsic->first;
+        width = intrinsic->width;
     } else if (specified) {
         width = *specified;
     } else if (shrinkToFit) {
@@ -706,7 +745,10 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
     // Children, top to bottom. Adjacent sibling margins collapse.
     float contentHeight = 0;
     if (box.replaced) {
-        contentHeight = intrinsic->second;
+        contentHeight = intrinsic->height;
+        // max-width: 100% shrank the image: shrink its height to match.
+        if (intrinsic->autoHeight && intrinsic->ratio && *intrinsic->ratio > 0 && width != intrinsic->width)
+            contentHeight = width / *intrinsic->ratio;
     } else {
         float cursor = box.content.y;
         float pendingMargin = 0;
@@ -773,9 +815,10 @@ const dom::Element* LayoutBox::element() const
     return styled && styled->node->isElement() ? static_cast<const dom::Element*>(styled->node) : nullptr;
 }
 
-std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts)
+std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts,
+                                          const ImageSource* images)
 {
-    Context ctx { fonts, viewport };
+    Context ctx { fonts, viewport, images };
     auto box = makeBox(root, false);
     resolveEdges(*box, viewport.width, ctx);
     layoutBlock(*box, 0, box->margin.top, viewport.width, ctx, false);

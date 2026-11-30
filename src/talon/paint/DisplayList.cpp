@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <sstream>
 
 #include "talon/paint/Color.h"
 
@@ -80,6 +81,33 @@ int listItemNumber(const dom::Element& item)
     return number;
 }
 
+std::vector<std::string> words(std::string_view s)
+{
+    std::vector<std::string> out;
+    std::istringstream stream { std::string(s) };
+    for (std::string w; stream >> w;)
+        out.push_back(w);
+    return out;
+}
+
+std::optional<float> backgroundLength(std::string_view v, float base, float fontSize)
+{
+    float n = 0;
+    auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), n);
+    if (error != std::errc())
+        return std::nullopt;
+    std::string_view unit(end, static_cast<size_t>(v.data() + v.size() - end));
+    if (unit == "%")
+        return base * n / 100;
+    if (unit == "px" || (unit.empty() && n == 0))
+        return n;
+    if (unit == "em")
+        return n * fontSize;
+    if (unit == "rem")
+        return n * 16;
+    return std::nullopt;
+}
+
 // The first line box inside `box`, searching depth-first.
 const layout::LineBox* firstLine(const LayoutBox& box)
 {
@@ -96,7 +124,8 @@ const layout::LineBox* firstLine(const LayoutBox& box)
 
 class Builder {
 public:
-    Builder(DisplayList& list, layout::FontProvider& fonts) : m_list(list), m_fonts(fonts) {}
+    Builder(DisplayList& list, layout::FontProvider& fonts, const layout::ImageSource* images)
+        : m_list(list), m_fonts(fonts), m_images(images) {}
 
     void paintRoot(const LayoutBox& root)
     {
@@ -187,6 +216,10 @@ private:
             if (&box != m_skipBackground && !hasMask) {
                 if (auto background = parseColor(prop(s, "background-color"), color))
                     addRect(border.x, border.y, border.width, border.height, *background);
+                if (m_images) {
+                    if (auto image = m_images->backgroundImage(prop(s, "background-image")))
+                        paintBackgroundImage(box, std::move(image));
+                }
             }
             auto sideColor = [&](std::string_view side) {
                 return parseColor(prop(s, "border-" + std::string(side) + "-color"), color).value_or(color);
@@ -196,8 +229,13 @@ private:
             addRect(border.x, border.y, box.border.left, border.height, sideColor("left"));
             addRect(border.right() - box.border.right, border.y, box.border.right, border.height, sideColor("right"));
 
-            // Images don't load yet: outline where they will go.
-            if (box.replaced && box.element() && box.element()->tagName() == "img" && box.content.width > 0 && box.content.height > 0) {
+            bool isImg = box.replaced && box.element() && box.element()->tagName() == "img";
+            auto image = isImg && m_images ? m_images->image(*box.element()) : nullptr;
+            if (image && box.content.width > 0 && box.content.height > 0) {
+                Rect c = box.content;
+                addImage(std::move(image), c.x, c.y, c.width, c.height, false, false, c);
+            } else if (isImg && box.content.width > 0 && box.content.height > 0) {
+                // Not loaded (or not decodable): outline where it would go.
                 gfx::Color placeholder { 0, 0, 0, 40 };
                 Rect c = box.content;
                 addRect(c.x, c.y, c.width, 1, placeholder);
@@ -213,6 +251,104 @@ private:
         for (const auto& child : box.children)
             paintBox(*child);
         m_opacity = savedOpacity;
+    }
+
+    void addImage(std::shared_ptr<const gfx::Image> image, float x, float y, float w, float h, bool repeatX, bool repeatY, const Rect& clip)
+    {
+        if (w < 0.5f || h < 0.5f || m_opacity < 0.5f) // partial opacity on images isn't supported yet
+            return;
+        DisplayItem item;
+        item.kind = DisplayItem::Kind::Image;
+        item.image = std::move(image);
+        item.x = x;
+        item.y = y;
+        item.tileWidth = w;
+        item.tileHeight = h;
+        item.repeatX = repeatX;
+        item.repeatY = repeatY;
+        item.clipX = clip.x;
+        item.clipY = clip.y;
+        item.clipWidth = clip.width;
+        item.clipHeight = clip.height;
+        m_list.items.push_back(std::move(item));
+    }
+
+    void paintBackgroundImage(const LayoutBox& box, std::shared_ptr<const gfx::Image> image)
+    {
+        const css::ComputedStyle& s = *box.style;
+        float fs = fontSizeOf(s);
+        Rect area = box.paddingBox();
+        auto iw = static_cast<float>(image->width), ih = static_cast<float>(image->height);
+
+        // background-size
+        float tw = iw, th = ih;
+        std::string size = prop(s, "background-size");
+        auto sizeParts = words(size);
+        if (size == "cover" || size == "contain") {
+            float scale = size == "cover" ? std::max(area.width / iw, area.height / ih) : std::min(area.width / iw, area.height / ih);
+            tw = iw * scale;
+            th = ih * scale;
+        } else if (!sizeParts.empty()) {
+            auto w = sizeParts[0] != "auto" ? backgroundLength(sizeParts[0], area.width, fs) : std::nullopt;
+            auto h = sizeParts.size() > 1 && sizeParts[1] != "auto" ? backgroundLength(sizeParts[1], area.height, fs) : std::nullopt;
+            if (w && h) {
+                tw = *w;
+                th = *h;
+            } else if (w) {
+                tw = *w;
+                th = ih * *w / iw;
+            } else if (h) {
+                th = *h;
+                tw = iw * *h / ih;
+            }
+        }
+        if (tw < 0.5f || th < 0.5f)
+            return;
+
+        // background-position: keywords, percentages or lengths
+        std::string px = "0%", py = "0%";
+        bool xSet = false, ySet = false;
+        auto parts = words(prop(s, "background-position"));
+        for (size_t i = 0; i < parts.size() && i < 2; ++i) {
+            const std::string& p = parts[i];
+            if (p == "left" || p == "right") {
+                px = p == "left" ? "0%" : "100%";
+                xSet = true;
+            } else if (p == "top" || p == "bottom") {
+                py = p == "top" ? "0%" : "100%";
+                ySet = true;
+            } else if (p == "center") {
+                if (!xSet && (i == 0 || ySet)) {
+                    px = "50%";
+                    xSet = true;
+                } else {
+                    py = "50%";
+                    ySet = true;
+                }
+            } else if (!xSet) {
+                px = p;
+                xSet = true;
+            } else {
+                py = p;
+                ySet = true;
+            }
+        }
+        if (parts.size() == 1 && parts[0] == "center")
+            py = "50%";
+        float x = area.x + backgroundLength(px, area.width - tw, fs).value_or(0);
+        float y = area.y + backgroundLength(py, area.height - th, fs).value_or(0);
+
+        // background-repeat
+        auto repeat = words(prop(s, "background-repeat"));
+        bool repeatX = true, repeatY = true;
+        if (repeat.size() == 1) {
+            repeatX = repeat[0] == "repeat" || repeat[0] == "repeat-x" || repeat[0] == "space" || repeat[0] == "round";
+            repeatY = repeat[0] == "repeat" || repeat[0] == "repeat-y" || repeat[0] == "space" || repeat[0] == "round";
+        } else if (repeat.size() >= 2) {
+            repeatX = repeat[0] != "no-repeat";
+            repeatY = repeat[1] != "no-repeat";
+        }
+        addImage(std::move(image), x, y, tw, th, repeatX, repeatY, box.borderBox());
     }
 
     void paintMarker(const LayoutBox& box, gfx::Color color)
@@ -317,18 +453,63 @@ private:
 
     DisplayList& m_list;
     layout::FontProvider& m_fonts;
+    const layout::ImageSource* m_images = nullptr;
     const LayoutBox* m_skipBackground = nullptr;
     float m_opacity = 1;
 };
 
 } // namespace
 
-DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts)
+DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider& fonts, const layout::ImageSource* images)
 {
     DisplayList list;
-    Builder(list, fonts).paintRoot(root);
+    Builder(list, fonts, images).paintRoot(root);
     return list;
 }
+
+namespace {
+
+void drawImageItem(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, float offsetY)
+{
+    if (!item.image)
+        return;
+    int tw = std::max(1, static_cast<int>(std::lround(item.tileWidth)));
+    int th = std::max(1, static_cast<int>(std::lround(item.tileHeight)));
+    if (!item.scaled || item.scaled->width != tw || item.scaled->height != th)
+        item.scaled = std::make_shared<gfx::Image>(gfx::scaleImage(*item.image, tw, th));
+
+    int savedX0 = canvas.clipLeft(), savedY0 = canvas.clipTop(), savedX1 = canvas.clipRight(), savedY1 = canvas.clipBottom();
+    int x0 = std::max(savedX0, static_cast<int>(std::floor(item.clipX + offsetX)));
+    int y0 = std::max(savedY0, static_cast<int>(std::floor(item.clipY + offsetY)));
+    int x1 = std::min(savedX1, static_cast<int>(std::ceil(item.clipX + item.clipWidth + offsetX)));
+    int y1 = std::min(savedY1, static_cast<int>(std::ceil(item.clipY + item.clipHeight + offsetY)));
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    canvas.setClip(x0, y0, x1 - x0, y1 - y0);
+
+    float startX = item.x + offsetX, startY = item.y + offsetY;
+    if (item.repeatX && startX > static_cast<float>(x0))
+        startX -= std::ceil((startX - static_cast<float>(x0)) / static_cast<float>(tw)) * static_cast<float>(tw);
+    if (item.repeatY && startY > static_cast<float>(y0))
+        startY -= std::ceil((startY - static_cast<float>(y0)) / static_cast<float>(th)) * static_cast<float>(th);
+    if (item.repeatX && startX + static_cast<float>(tw) < static_cast<float>(x0))
+        startX += std::floor((static_cast<float>(x0) - startX) / static_cast<float>(tw)) * static_cast<float>(tw);
+    if (item.repeatY && startY + static_cast<float>(th) < static_cast<float>(y0))
+        startY += std::floor((static_cast<float>(y0) - startY) / static_cast<float>(th)) * static_cast<float>(th);
+
+    for (float y = startY; y < static_cast<float>(y1); y += static_cast<float>(th)) {
+        for (float x = startX; x < static_cast<float>(x1); x += static_cast<float>(tw)) {
+            canvas.drawImage(*item.scaled, static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y)));
+            if (!item.repeatX)
+                break;
+        }
+        if (!item.repeatY)
+            break;
+    }
+    canvas.setClip(savedX0, savedY0, savedX1 - savedX0, savedY1 - savedY0);
+}
+
+} // namespace
 
 void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, float offsetY)
 {
@@ -340,6 +521,9 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
         if (item.kind == DisplayItem::Kind::Text && item.font) {
             y0 = item.baseline + offsetY - item.font->size() * 1.5f;
             y1 = item.baseline + offsetY + item.font->size();
+        } else if (item.kind == DisplayItem::Kind::Image) {
+            y0 = item.clipY + offsetY;
+            y1 = y0 + item.clipHeight;
         } else if (item.kind == DisplayItem::Kind::Disc || item.kind == DisplayItem::Kind::Circle) {
             y0 = item.y + offsetY - item.width - 1;
             y1 = item.y + offsetY + item.width + 1;
@@ -360,6 +544,9 @@ void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, floa
             break;
         case DisplayItem::Kind::Circle:
             canvas.strokeCircle(item.x + offsetX, item.y + offsetY, item.width, item.height, item.color);
+            break;
+        case DisplayItem::Kind::Image:
+            drawImageItem(item, canvas, offsetX, offsetY);
             break;
         }
     }

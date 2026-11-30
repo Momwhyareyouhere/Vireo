@@ -1,6 +1,10 @@
 #include "talon/Page.h"
 
+#include <atomic>
 #include <chrono>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <iostream>
 
 #include "talon/html/Parser.h"
@@ -42,13 +46,18 @@ std::string escapeHtml(std::string_view text)
     return out;
 }
 
-// Adds <style> blocks and <link rel=stylesheet> files in document order.
-void collectStylesheets(const dom::Node& node, const net::URL& base, css::StyleResolver& resolver)
+// A stylesheet in document order: inline text, or a URL to fetch.
+struct SheetSource {
+    std::string text;
+    std::optional<net::URL> url;
+};
+
+void gatherStylesheets(const dom::Node& node, const net::URL& base, std::vector<SheetSource>& out)
 {
     if (node.isElement()) {
         const auto& element = static_cast<const dom::Element&>(node);
         if (element.tagName() == "style") {
-            resolver.addStylesheet(css::parseStylesheet(textContent(element)));
+            out.push_back({ textContent(element), std::nullopt });
         } else if (element.tagName() == "link") {
             const std::string* rel = element.getAttribute("rel");
             const std::string* href = element.getAttribute("href");
@@ -56,19 +65,46 @@ void collectStylesheets(const dom::Node& node, const net::URL& base, css::StyleR
             bool isStylesheet = rel && rel->find("stylesheet") != std::string::npos && rel->find("alternate") == std::string::npos;
             bool isPrint = media && media->find("print") != std::string::npos && media->find("screen") == std::string::npos;
             if (isStylesheet && href && !isPrint) {
-                auto url = net::URL::parse(*href, &base);
-                auto css = url ? net::load(*url) : std::unexpected(std::string("invalid URL"));
-                if (css && css->status < 400) {
-                    std::string encoding = text::normalizeEncodingLabel(css->charset());
-                    resolver.addStylesheet(css::parseStylesheet(text::decodeToUtf8(css->body, encoding.empty() ? "utf-8" : encoding)));
-                } else {
-                    std::cerr << "vireo: stylesheet " << *href << ": " << (css ? css->reason : css.error()) << "\n";
-                }
+                if (auto url = net::URL::parse(*href, &base))
+                    out.push_back({ {}, std::move(*url) });
             }
         }
     }
     for (const auto& child : node.children())
-        collectStylesheets(*child, base, resolver);
+        gatherStylesheets(*child, base, out);
+}
+
+// The URL an <img> shows: src, or else the first srcset candidate.
+std::optional<std::string> imageSource(const dom::Element& img)
+{
+    if (const std::string* src = img.getAttribute("src"); src && !src->empty())
+        return *src;
+    if (const std::string* srcset = img.getAttribute("srcset")) {
+        std::string_view candidates = *srcset;
+        size_t start = candidates.find_first_not_of(" \t\n");
+        if (start == std::string_view::npos)
+            return std::nullopt;
+        size_t end = candidates.find_first_of(" \t\n,", start);
+        return std::string(candidates.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
+    }
+    return std::nullopt;
+}
+
+// Runs fn(i) for i in [0, count) on a few threads.
+template <typename Fn>
+void parallelFor(size_t count, Fn fn)
+{
+    std::atomic<size_t> next { 0 };
+    auto worker = [&] {
+        for (size_t i = next++; i < count; i = next++)
+            fn(i);
+    };
+    std::vector<std::jthread> threads;
+    size_t workers = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), count);
+    for (size_t t = 1; t < workers; ++t)
+        threads.emplace_back(worker);
+    if (count > 0)
+        worker();
 }
 
 const dom::Element* findElement(const dom::Node& node, std::string_view tag)
@@ -164,6 +200,53 @@ std::optional<float> findAnchor(const layout::LayoutBox& box, std::string_view n
 
 } // namespace
 
+class PageImages final : public layout::ImageSource {
+public:
+    explicit PageImages(net::URL base) : m_base(std::move(base)) {}
+
+    std::shared_ptr<const gfx::Image> image(const dom::Element& img) const override
+    {
+        auto it = m_elements.find(&img);
+        return it == m_elements.end() ? nullptr : find(it->second);
+    }
+
+    std::shared_ptr<const gfx::Image> backgroundImage(std::string_view cssValue) const override
+    {
+        auto url = resolveCss(cssValue);
+        return url ? find(*url) : nullptr;
+    }
+
+    // URL of a CSS url() value, resolved against the page.
+    std::optional<std::string> resolveCss(std::string_view cssValue) const
+    {
+        if (cssValue.empty() || cssValue == "none")
+            return std::nullopt;
+        auto raw = css::cssUrl(cssValue);
+        if (!raw)
+            return std::nullopt;
+        auto url = net::URL::parse(*raw, &m_base);
+        return url ? std::optional<std::string>(url->serialize(false)) : std::nullopt;
+    }
+
+    std::shared_ptr<const gfx::Image> find(const std::string& url) const
+    {
+        auto it = m_images.find(url);
+        return it == m_images.end() ? nullptr : it->second;
+    }
+
+    net::URL m_base;
+    std::unordered_map<const dom::Element*, std::string> m_elements; // <img> -> URL
+    std::unordered_map<std::string, std::shared_ptr<const gfx::Image>> m_images;
+};
+
+Page::Page(layout::FontProvider& fonts, const layout::Viewport& viewport)
+    : m_fonts(fonts)
+    , m_viewport(viewport)
+{
+}
+
+Page::~Page() = default;
+
 std::optional<float> Page::anchorPosition(std::string_view fragment) const
 {
     if (!m_layout || fragment.empty())
@@ -187,15 +270,15 @@ Page::load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewp
 }
 
 std::unique_ptr<Page> Page::fromResponse(net::Response response, layout::FontProvider& fonts,
-                                         const layout::Viewport& viewport, bool loadStylesheets)
+                                         const layout::Viewport& viewport, bool loadSubresources)
 {
     std::unique_ptr<Page> page(new Page(fonts, viewport));
     page->m_response = std::move(response);
-    page->build(loadStylesheets);
+    page->build(loadSubresources);
     return page;
 }
 
-void Page::build(bool loadStylesheets)
+void Page::build(bool loadSubresources)
 {
     std::string mime = m_response.mimeType();
     m_encoding = text::detectHtmlEncoding(m_response.body, m_response.charset());
@@ -218,15 +301,110 @@ void Page::build(bool loadStylesheets)
 
     start = Clock::now();
     m_resolver = std::make_unique<css::StyleResolver>();
-    if (loadStylesheets)
-        collectStylesheets(*m_document, m_response.url, *m_resolver);
+    loadStylesheets(loadSubresources);
     m_timings.stylesheets = millisecondsSince(start);
 
     start = Clock::now();
     m_styled = m_resolver->resolve(*m_document);
     m_timings.style = millisecondsSince(start);
 
+    start = Clock::now();
+    m_images = std::make_unique<PageImages>(m_response.url);
+    if (loadSubresources)
+        loadImages();
+    m_timings.images = millisecondsSince(start);
+
     relayout();
+}
+
+void Page::loadStylesheets(bool fetch)
+{
+    std::vector<SheetSource> sources;
+    gatherStylesheets(*m_document, m_response.url, sources);
+
+    std::vector<net::URL> urls;
+    for (const auto& source : sources) {
+        if (source.url && fetch)
+            urls.push_back(*source.url);
+    }
+    auto responses = net::loadAll(urls); // all at once, in parallel
+
+    size_t next = 0;
+    for (const auto& source : sources) {
+        if (!source.url) {
+            m_resolver->addStylesheet(css::parseStylesheet(source.text));
+            continue;
+        }
+        if (!fetch)
+            continue;
+        auto& css = responses[next++];
+        if (!css || css->status >= 400) {
+            std::cerr << "vireo: stylesheet " << source.url->serialize() << ": " << (css ? css->reason : css.error()) << "\n";
+            continue;
+        }
+        std::string encoding = text::normalizeEncodingLabel(css->charset());
+        auto sheet = css::parseStylesheet(text::decodeToUtf8(css->body, encoding.empty() ? "utf-8" : encoding));
+        // url(...) in a stylesheet is relative to the stylesheet, not the page.
+        const net::URL& base = css->url;
+        css::rewriteUrls(sheet, [&](std::string_view raw) {
+            auto absolute = net::URL::parse(raw, &base);
+            return absolute ? absolute->serialize() : std::string(raw);
+        });
+        m_resolver->addStylesheet(std::move(sheet));
+    }
+}
+
+void Page::loadImages()
+{
+    constexpr size_t kMaxImages = 300;
+    std::vector<std::string> urls;
+    std::unordered_set<std::string> seen;
+    auto want = [&](const std::string& url) {
+        if (urls.size() < kMaxImages && seen.insert(url).second)
+            urls.push_back(url);
+    };
+
+    // Only rendered elements: display:none subtrees aren't in the styled tree.
+    auto walk = [&](auto& self, const css::StyledNode& node) -> void {
+        if (node.node->isElement()) {
+            const auto& element = static_cast<const dom::Element&>(*node.node);
+            if (element.tagName() == "img") {
+                if (auto src = imageSource(element)) {
+                    if (auto url = net::URL::parse(*src, &m_response.url)) {
+                        m_images->m_elements[&element] = url->serialize(false);
+                        want(url->serialize(false));
+                    }
+                }
+            }
+            if (const std::string* background = node.style.get("background-image")) {
+                if (auto url = m_images->resolveCss(*background))
+                    want(*url);
+            }
+        }
+        for (const auto& child : node.children)
+            self(self, *child);
+    };
+    if (m_styled)
+        walk(walk, *m_styled);
+
+    std::vector<net::URL> parsed;
+    for (const auto& url : urls)
+        parsed.push_back(*net::URL::parse(url));
+    auto responses = net::loadAll(parsed);
+
+    std::vector<std::shared_ptr<const gfx::Image>> decoded(responses.size());
+    parallelFor(responses.size(), [&](size_t i) {
+        if (responses[i] && responses[i]->status < 400) {
+            if (auto image = gfx::decodeImage(responses[i]->body))
+                decoded[i] = std::make_shared<const gfx::Image>(std::move(*image));
+        }
+    });
+    for (size_t i = 0; i < urls.size(); ++i) {
+        if (decoded[i]) {
+            m_images->m_images[urls[i]] = std::move(decoded[i]);
+            ++m_timings.imageCount;
+        }
+    }
 }
 
 void Page::relayout()
@@ -237,11 +415,11 @@ void Page::relayout()
         return;
     }
     auto start = Clock::now();
-    m_layout = layout::layoutDocument(*m_styled, m_viewport, m_fonts);
+    m_layout = layout::layoutDocument(*m_styled, m_viewport, m_fonts, m_images.get());
     m_timings.layout = millisecondsSince(start);
 
     start = Clock::now();
-    m_displayList = paint::buildDisplayList(*m_layout, m_fonts);
+    m_displayList = paint::buildDisplayList(*m_layout, m_fonts, m_images.get());
     m_timings.paint = millisecondsSince(start);
 }
 

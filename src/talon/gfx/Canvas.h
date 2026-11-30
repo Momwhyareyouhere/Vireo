@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include "talon/gfx/Image.h"
+
 namespace talon::gfx {
 
 struct Color {
@@ -26,7 +28,9 @@ public:
 
     void setClip(int x, int y, int width, int height);
     void resetClip() { setClip(0, 0, m_width, m_height); }
+    int clipLeft() const { return m_clipX0; }
     int clipTop() const { return m_clipY0; }
+    int clipRight() const { return m_clipX1; }
     int clipBottom() const { return m_clipY1; }
 
     void clear(Color color);
@@ -34,6 +38,9 @@ public:
     void fillCircle(float cx, float cy, float radius, Color color);
     void strokeCircle(float cx, float cy, float radius, float thickness, Color color);
     void drawLine(float x0, float y0, float x1, float y1, float thickness, Color color);
+
+    // Draws an image 1:1 with its top-left at (x, y), blending its alpha.
+    void drawImage(const Image& image, int x, int y);
 
     // Draws an 8-bit coverage mask (e.g. a glyph) in `color`.
     void drawMask(int x, int y, const uint8_t* mask, int width, int height, int pitch, Color color);

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "talon/css/StyleResolver.h"
+#include "talon/gfx/Image.h"
 #include "talon/layout/Font.h"
 
 namespace talon::layout {
@@ -78,11 +79,20 @@ struct Viewport {
     float height = 720;
 };
 
+// Decoded images for a page: <img> elements and CSS background images.
+class ImageSource {
+public:
+    virtual ~ImageSource() = default;
+    virtual std::shared_ptr<const gfx::Image> image(const dom::Element& img) const = 0;
+    virtual std::shared_ptr<const gfx::Image> backgroundImage(std::string_view cssValue) const = 0;
+};
+
 // The font a computed style asks for.
 FontDescription fontFor(const css::ComputedStyle& style);
 
 // Builds the box tree for a styled document and lays it out.
-std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts);
+std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts,
+                                          const ImageSource* images = nullptr);
 
 void dumpLayoutTree(const LayoutBox& box, std::ostream& out, int depth = 0);
 

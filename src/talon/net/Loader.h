@@ -3,6 +3,7 @@
 #include <chrono>
 #include <expected>
 #include <string>
+#include <vector>
 
 #include "talon/net/Http.h"
 #include "talon/net/URL.h"
@@ -17,5 +18,9 @@ struct LoadOptions {
 
 // Loads an http:, https: or file: URL, following redirects.
 std::expected<Response, std::string> load(const URL& url, const LoadOptions& options = {});
+
+// Loads several URLs at once on up to `parallel` threads. Results are in the
+// same order as `urls`.
+std::vector<std::expected<Response, std::string>> loadAll(const std::vector<URL>& urls, const LoadOptions& options = {}, size_t parallel = 8);
 
 } // namespace talon::net

@@ -450,4 +450,35 @@ Stylesheet parseStylesheet(std::string_view css, int viewportWidth)
     return sheet;
 }
 
+std::optional<std::string> cssUrl(std::string_view value)
+{
+    value = trim(value);
+    if (value.size() < 5 || lowercase(value.substr(0, 4)) != "url(" || value.back() != ')')
+        return std::nullopt;
+    std::string_view inside = trim(value.substr(4, value.size() - 5));
+    if (inside.size() >= 2 && (inside.front() == '"' || inside.front() == '\'') && inside.back() == inside.front())
+        inside = inside.substr(1, inside.size() - 2);
+    return std::string(inside);
+}
+
+void rewriteUrls(Stylesheet& sheet, const std::function<std::string(std::string_view)>& resolve)
+{
+    for (Rule& rule : sheet.rules) {
+        for (Declaration& d : rule.declarations) {
+            std::string& v = d.value;
+            for (size_t pos = lowercase(v).find("url("); pos != std::string::npos; pos = lowercase(v).find("url(", pos + 1)) {
+                size_t close = findTopLevel(v, pos + 4, ")");
+                if (close == std::string::npos)
+                    break;
+                auto url = cssUrl(std::string_view(v).substr(pos, close - pos + 1));
+                if (!url)
+                    break;
+                std::string replacement = "url(\"" + resolve(*url) + "\")";
+                v.replace(pos, close - pos + 1, replacement);
+                pos += replacement.size() - 1;
+            }
+        }
+    }
+}
+
 } // namespace talon::css

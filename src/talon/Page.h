@@ -13,21 +13,27 @@
 
 namespace talon {
 
+class PageImages;
+
 // A loaded web page and everything derived from it: DOM, styles, layout and
 // display list. This is the engine's main entry point for a browser.
 class Page {
 public:
     struct Timings {
-        double load = 0, parse = 0, stylesheets = 0, style = 0, layout = 0, paint = 0;
+        double load = 0, parse = 0, stylesheets = 0, style = 0, images = 0, layout = 0, paint = 0;
+        size_t imageCount = 0;
     };
 
     // Fetches `url` (following redirects) and builds the page.
     static std::expected<std::unique_ptr<Page>, std::string>
     load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewport& viewport);
 
-    // Builds a page from an already loaded response (e.g. stdin, built-in pages).
+    // Builds a page from an already loaded response (e.g. stdin, built-in
+    // pages). With loadSubresources, also fetches stylesheets and images.
     static std::unique_ptr<Page> fromResponse(net::Response response, layout::FontProvider& fonts,
-                                              const layout::Viewport& viewport, bool loadStylesheets = true);
+                                              const layout::Viewport& viewport, bool loadSubresources = true);
+
+    ~Page();
 
     // Re-runs layout and painting for a new viewport size.
     void setViewport(const layout::Viewport& viewport);
@@ -51,9 +57,11 @@ public:
     std::optional<float> anchorPosition(std::string_view fragment) const;
 
 private:
-    Page(layout::FontProvider& fonts, const layout::Viewport& viewport) : m_fonts(fonts), m_viewport(viewport) {}
+    Page(layout::FontProvider& fonts, const layout::Viewport& viewport);
 
-    void build(bool loadStylesheets);
+    void build(bool loadSubresources);
+    void loadStylesheets(bool fetch);
+    void loadImages();
     void relayout();
 
     layout::FontProvider& m_fonts;
@@ -66,6 +74,7 @@ private:
     std::unique_ptr<css::StyleResolver> m_resolver;
     std::unique_ptr<css::StyledNode> m_styled;
     std::unique_ptr<layout::LayoutBox> m_layout;
+    std::unique_ptr<PageImages> m_images;
     paint::DisplayList m_displayList;
     Timings m_timings;
 };

@@ -35,6 +35,7 @@ void printUsage(std::ostream& out)
            "  --width=N          viewport width (default 1280)\n"
            "  --height=N         viewport height (default 800)\n"
            "  --full             with --screenshot: capture the whole page\n"
+           "  --scroll=N         with --screenshot: start N pixels down the page\n"
            "  --headers          print the response status and headers (stderr)\n"
            "  --time             print timings for each step (stderr)\n"
            "  --version          print the version and exit\n"
@@ -48,7 +49,7 @@ int main(int argc, char** argv)
     enum class Output { Window, Screenshot, Dom, Source, Style, Layout };
     Output output = Output::Window;
     std::string screenshotPath;
-    float width = 1280, height = 800;
+    float width = 1280, height = 800, scroll = 0;
     bool fullPage = false, showHeaders = false, showTime = false;
     std::string target;
 
@@ -76,6 +77,8 @@ int main(int argc, char** argv)
                 width = std::stof(arg.substr(8));
             } else if (arg.starts_with("--height=")) {
                 height = std::stof(arg.substr(9));
+            } else if (arg.starts_with("--scroll=")) {
+                scroll = std::stof(arg.substr(9));
             } else if (arg == "--full") {
                 fullPage = true;
             } else if (arg == "--headers") {
@@ -157,7 +160,7 @@ int main(int argc, char** argv)
         int h = static_cast<int>(fullPage ? std::min(page->contentHeight(), 20000.f) : height);
         talon::gfx::Canvas canvas(w, std::max(1, h));
         canvas.clear(page->displayList().background);
-        talon::paint::rasterize(page->displayList(), canvas, 0, 0);
+        talon::paint::rasterize(page->displayList(), canvas, 0, fullPage ? 0 : -scroll);
         if (!canvas.writePng(screenshotPath)) {
             std::cerr << "vireo: cannot write " << screenshotPath << "\n";
             return 1;
@@ -171,7 +174,7 @@ int main(int argc, char** argv)
     if (showTime) {
         const auto& t = page->timings();
         std::cerr << "load " << t.load << " ms, parse " << t.parse << " ms, stylesheets " << t.stylesheets
-                  << " ms, style " << t.style << " ms, layout " << t.layout << " ms, display list " << t.paint
+                  << " ms, style " << t.style << " ms, images " << t.images << " ms (" << t.imageCount << " decoded), layout " << t.layout << " ms, display list " << t.paint
                   << " ms (" << response.body.size() << " bytes, " << page->encoding() << ")\n";
     }
     return 0;

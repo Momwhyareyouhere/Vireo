@@ -20,6 +20,11 @@ find_package(ZLIB REQUIRED)
 find_package(Freetype REQUIRED)
 find_package(Fontconfig REQUIRED)
 find_package(SDL3 REQUIRED CONFIG)
+find_package(PNG REQUIRED)
+find_package(GIF REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
+pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 
 add_library(talon STATIC
     src/talon/dom/Node.cpp
@@ -35,12 +40,14 @@ add_library(talon STATIC
     src/talon/layout/Layout.cpp
     src/talon/layout/SystemFonts.cpp
     src/talon/gfx/Canvas.cpp
+    src/talon/gfx/Image.cpp
     src/talon/paint/Color.cpp
     src/talon/paint/DisplayList.cpp
     src/talon/Page.cpp
 )
 target_include_directories(talon PUBLIC src)
-target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Freetype::Freetype Fontconfig::Fontconfig)
+target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Freetype::Freetype Fontconfig::Fontconfig
+    PNG::PNG GIF::GIF PkgConfig::TURBOJPEG PkgConfig::WEBP)
 target_compile_options(talon PRIVATE ${VIREO_WARNINGS})
 
 # ---------------------------------------------------------------------------
@@ -54,7 +61,7 @@ target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-foreach(name html_parser url http encoding css layout paint)
+foreach(name html_parser url http encoding css layout paint image)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)

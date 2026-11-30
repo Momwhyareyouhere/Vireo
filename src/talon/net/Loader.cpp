@@ -1,6 +1,10 @@
 #include "talon/net/Loader.h"
 
+#include <algorithm>
+#include <atomic>
 #include <fstream>
+#include <optional>
+#include <thread>
 #include <sstream>
 
 #include "talon/net/Connection.h"
@@ -32,6 +36,64 @@ std::string_view guessMimeType(std::string_view path)
     if (ext == "txt" || ext == "md")
         return "text/plain";
     return "application/octet-stream";
+}
+
+std::optional<std::string> decodeBase64(std::string_view text)
+{
+    auto value = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+' || c == '-') return 62;
+        if (c == '/' || c == '_') return 63;
+        return -1;
+    };
+    std::string out;
+    unsigned buffer = 0;
+    int bits = 0;
+    for (char c : text) {
+        if (c == '=' || c == ' ' || c == '\n' || c == '\r' || c == '\t')
+            continue;
+        int v = value(c);
+        if (v < 0)
+            return std::nullopt;
+        buffer = (buffer << 6) | static_cast<unsigned>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += static_cast<char>((buffer >> bits) & 0xFF);
+        }
+    }
+    return out;
+}
+
+// data:[<mime>][;base64],<payload>
+std::expected<Response, std::string> loadData(const URL& url)
+{
+    std::string rest = url.pathAndQuery();
+    size_t comma = rest.find(',');
+    if (comma == std::string::npos)
+        return std::unexpected("malformed data: URL");
+    std::string meta = percentDecode(rest.substr(0, comma));
+    std::string payload = percentDecode(rest.substr(comma + 1));
+
+    bool base64 = meta.size() >= 7 && meta.ends_with(";base64");
+    if (base64)
+        meta.resize(meta.size() - 7);
+    Response response;
+    response.url = url;
+    response.status = 200;
+    response.reason = "OK";
+    response.headers.add("Content-Type", meta.empty() || meta[0] == ';' ? "text/plain" + meta : meta);
+    if (base64) {
+        auto decoded = decodeBase64(payload);
+        if (!decoded)
+            return std::unexpected("invalid base64 in data: URL");
+        response.body = std::move(*decoded);
+    } else {
+        response.body = std::move(payload);
+    }
+    return response;
 }
 
 std::expected<Response, std::string> loadFile(const URL& url)
@@ -136,6 +198,8 @@ std::expected<Response, std::string> load(const URL& startUrl, const LoadOptions
             response = fetchHttp(url, options);
         else if (url.scheme() == "file")
             response = loadFile(url);
+        else if (url.scheme() == "data")
+            return loadData(url);
         else
             return std::unexpected("unsupported URL scheme '" + url.scheme() + "'");
 
@@ -157,6 +221,23 @@ std::expected<Response, std::string> load(const URL& startUrl, const LoadOptions
             next->setFragment(url.fragment()); // fragments carry over redirects
         url = std::move(*next);
     }
+}
+
+std::vector<std::expected<Response, std::string>> loadAll(const std::vector<URL>& urls, const LoadOptions& options, size_t parallel)
+{
+    std::vector<std::expected<Response, std::string>> results(urls.size(), std::unexpected(std::string("not loaded")));
+    std::atomic<size_t> next { 0 };
+    auto worker = [&] {
+        for (size_t i = next++; i < urls.size(); i = next++)
+            results[i] = load(urls[i], options);
+    };
+    std::vector<std::jthread> threads;
+    size_t count = std::min(parallel, urls.size());
+    for (size_t t = 1; t < count; ++t)
+        threads.emplace_back(worker);
+    if (count > 0)
+        worker(); // the calling thread works too
+    return results; // jthreads join here
 }
 
 } // namespace talon::net

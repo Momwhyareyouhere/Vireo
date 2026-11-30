@@ -356,16 +356,53 @@ void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std
                 style["list-style-type"] = l; // includes "none"
         }
     } else if (name == "background") {
-        style[name] = value;
-        // Pull out the color: "#fff", "red", "rgb(...) url(x.png) no-repeat".
-        for (const std::string& part : splitValue(value)) {
+        // [color] [url()] [position [/ size]] [repeat] [attachment] [box] — any order.
+        std::string color = "transparent", image = "none", repeat, position, size;
+        bool afterSlash = false;
+        auto isRepeat = [](std::string_view v) { return v == "repeat" || v == "no-repeat" || v == "repeat-x" || v == "repeat-y" || v == "space" || v == "round"; };
+        auto isPosition = [](std::string_view v) {
+            return v == "left" || v == "right" || v == "top" || v == "bottom" || v == "center"
+                || (!v.empty() && ((v[0] >= '0' && v[0] <= '9') || v[0] == '-' || v[0] == '.'));
+        };
+        std::vector<std::string> parts;
+        for (const std::string& raw : splitValue(value)) {
+            // Split "center/cover" into "center", "/", "cover".
+            size_t slash = raw.find('/');
+            if (slash == std::string::npos || raw.starts_with("url(") || raw.find('(') != std::string::npos) {
+                parts.push_back(raw);
+                continue;
+            }
+            if (slash > 0)
+                parts.push_back(raw.substr(0, slash));
+            parts.push_back("/");
+            if (slash + 1 < raw.size())
+                parts.push_back(raw.substr(slash + 1));
+        }
+        for (const std::string& part : parts) {
             std::string l = lowercase(part);
-            if (l.starts_with('#') || l.starts_with("rgb") || l.starts_with("hsl")
-                || (splitValue(value).size() == 1 && !l.starts_with("url(") && l != "none")) {
-                style["background-color"] = part;
-                break;
+            if (l == "/") {
+                afterSlash = true;
+            } else if (l.starts_with("url(") || l.ends_with("gradient(") || l.find("gradient(") != std::string::npos) {
+                image = part;
+            } else if (l == "none") {
+                image = "none";
+            } else if (isRepeat(l)) {
+                repeat += (repeat.empty() ? "" : " ") + l;
+            } else if (afterSlash && (isPosition(l) || l == "cover" || l == "contain" || l == "auto")) {
+                size += (size.empty() ? "" : " ") + l;
+            } else if (isPosition(l)) {
+                position += (position.empty() ? "" : " ") + l;
+            } else if (l == "scroll" || l == "fixed" || l == "local" || l.ends_with("-box") || l == "text") {
+                // attachment / origin / clip: not used yet
+            } else {
+                color = part;
             }
         }
+        style["background-color"] = color;
+        style["background-image"] = image;
+        style["background-repeat"] = repeat.empty() ? "repeat" : repeat;
+        style["background-position"] = position.empty() ? "0% 0%" : position;
+        style["background-size"] = size.empty() ? "auto" : size;
     } else {
         style[name] = value;
     }
