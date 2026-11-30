@@ -1,0 +1,453 @@
+#include "talon/css/Stylesheet.h"
+
+#include <algorithm>
+#include <charconv>
+
+namespace talon::css {
+
+namespace {
+
+bool isWhitespace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+bool isIdentChar(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        || static_cast<unsigned char>(c) >= 0x80;
+}
+
+std::string_view trim(std::string_view s)
+{
+    while (!s.empty() && isWhitespace(s.front()))
+        s.remove_prefix(1);
+    while (!s.empty() && isWhitespace(s.back()))
+        s.remove_suffix(1);
+    return s;
+}
+
+std::string lowercase(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+}
+
+std::string stripComments(std::string_view css)
+{
+    std::string out;
+    out.reserve(css.size());
+    char quote = 0;
+    for (size_t i = 0; i < css.size(); ++i) {
+        char c = css[i];
+        if (quote) {
+            out += c;
+            if (c == '\\' && i + 1 < css.size())
+                out += css[++i];
+            else if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+            size_t end = css.find("*/", i + 2);
+            if (end == std::string_view::npos)
+                break;
+            i = end + 1;
+            out += ' ';
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
+// Position of the first char from `targets` outside strings and (), [], {}.
+size_t findTopLevel(std::string_view s, size_t pos, std::string_view targets)
+{
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = pos; i < s.size(); ++i) {
+        char c = s[i];
+        if (quote) {
+            if (c == '\\')
+                ++i;
+            else if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (depth == 0 && targets.find(c) != std::string_view::npos)
+            return i;
+        if (c == '(' || c == '[' || c == '{')
+            ++depth;
+        else if ((c == ')' || c == ']' || c == '}') && depth > 0)
+            --depth;
+    }
+    return std::string_view::npos;
+}
+
+std::vector<std::string_view> splitTopLevel(std::string_view s, char separator)
+{
+    std::vector<std::string_view> parts;
+    size_t pos = 0;
+    for (;;) {
+        size_t end = findTopLevel(s, pos, std::string_view(&separator, 1));
+        parts.push_back(trim(s.substr(pos, end == std::string_view::npos ? std::string_view::npos : end - pos)));
+        if (end == std::string_view::npos)
+            return parts;
+        pos = end + 1;
+    }
+}
+
+std::string readIdent(std::string_view text, size_t& pos)
+{
+    std::string out;
+    while (pos < text.size()) {
+        char c = text[pos];
+        if (c == '\\' && pos + 1 < text.size()) {
+            out += text[pos + 1];
+            pos += 2;
+        } else if (isIdentChar(c)) {
+            out += c;
+            ++pos;
+        } else {
+            break;
+        }
+    }
+    return out;
+}
+
+// Evaluates a media query list against a screen of the given width.
+bool mediaApplies(std::string_view query, int viewportWidth)
+{
+    query = trim(query);
+    if (query.empty())
+        return true;
+    for (std::string_view part : splitTopLevel(query, ',')) {
+        std::string q = lowercase(part);
+        bool applies = true;
+        if (q.starts_with("not ") || q.find("print") != std::string::npos || q.find("speech") != std::string::npos)
+            applies = false;
+        if (q.find("prefers-color-scheme: dark") != std::string::npos || q.find("prefers-color-scheme:dark") != std::string::npos)
+            applies = false;
+        for (std::string_view feature : { "min-width", "max-width" }) {
+            for (size_t pos = q.find(feature); applies && pos != std::string::npos; pos = q.find(feature, pos + 1)) {
+                size_t i = q.find(':', pos);
+                if (i == std::string::npos)
+                    break;
+                std::string_view rest = trim(std::string_view(q).substr(i + 1));
+                double value = 0;
+                auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), value);
+                if (error != std::errc())
+                    continue;
+                if (std::string_view(end, 2) == "em" || std::string_view(end, 3) == "rem")
+                    value *= 16;
+                applies = feature == "min-width" ? viewportWidth >= value : viewportWidth <= value;
+            }
+        }
+        if (applies)
+            return true;
+    }
+    return false;
+}
+
+bool isOneOf(std::string_view name, std::initializer_list<std::string_view> list)
+{
+    return std::find(list.begin(), list.end(), name) != list.end();
+}
+
+// A pseudo-class that is valid but never matches yet (dynamic state,
+// pseudo-elements, functions we don't implement).
+SimpleSelector neverMatches()
+{
+    return { SimpleSelector::Type::PseudoClass, "never", {}, {}, {} };
+}
+
+bool parseCompound(std::string_view text, size_t& pos, std::vector<SimpleSelector>& parts);
+
+bool parsePseudo(std::string_view text, size_t& pos, std::vector<SimpleSelector>& parts)
+{
+    ++pos; // ':'
+    bool isElement = pos < text.size() && text[pos] == ':';
+    if (isElement)
+        ++pos;
+    std::string name = lowercase(readIdent(text, pos));
+    if (name.empty())
+        return false;
+
+    if (pos < text.size() && text[pos] == '(') {
+        size_t close = findTopLevel(text, pos + 1, ")");
+        if (close == std::string_view::npos)
+            return false;
+        std::string_view argument = trim(text.substr(pos + 1, close - pos - 1));
+        pos = close + 1;
+        if (name == "not" && !isElement) {
+            SimpleSelector notSelector { SimpleSelector::Type::PseudoClass, "not", {}, {}, {} };
+            size_t p = 0;
+            if (!parseCompound(argument, p, notSelector.argument) || p != argument.size())
+                return false;
+            parts.push_back(std::move(notSelector));
+            return true;
+        }
+        if (isOneOf(name, { "is", "where", "has", "nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type", "lang", "dir" })) {
+            parts.push_back(neverMatches());
+            return true;
+        }
+        return false;
+    }
+
+    static constexpr std::initializer_list<std::string_view> pseudoElements {
+        "before", "after", "first-line", "first-letter", "marker", "placeholder", "selection", "backdrop", "file-selector-button"
+    };
+    if (isElement) {
+        if (!isOneOf(name, pseudoElements) && !name.starts_with("-webkit-") && !name.starts_with("-moz-"))
+            return false;
+        parts.push_back(neverMatches());
+        return true;
+    }
+
+    if (isOneOf(name, { "first-child", "last-child", "only-child", "root", "empty", "link", "any-link" })) {
+        parts.push_back({ SimpleSelector::Type::PseudoClass, name, {}, {}, {} });
+        return true;
+    }
+    if (isOneOf(name, pseudoElements)
+        || isOneOf(name, { "hover", "active", "focus", "focus-within", "focus-visible", "visited", "target", "checked",
+                           "disabled", "enabled", "required", "optional", "valid", "invalid", "placeholder-shown",
+                           "default", "indeterminate", "read-only", "read-write", "first-of-type", "last-of-type",
+                           "only-of-type", "defined", "fullscreen", "modal", "open", "popover-open" })) {
+        parts.push_back(neverMatches());
+        return true;
+    }
+    return false;
+}
+
+bool parseAttribute(std::string_view inner, SimpleSelector& out)
+{
+    inner = trim(inner);
+    size_t pos = 0;
+    out.type = SimpleSelector::Type::Attribute;
+    out.name = lowercase(readIdent(inner, pos));
+    if (out.name.empty())
+        return false;
+    while (pos < inner.size() && isWhitespace(inner[pos]))
+        ++pos;
+    if (pos == inner.size())
+        return true; // [name]
+
+    if (inner[pos] == '=') {
+        out.op = "=";
+        ++pos;
+    } else if (pos + 1 < inner.size() && inner[pos + 1] == '=' && std::string_view("~^$*|").find(inner[pos]) != std::string_view::npos) {
+        out.op = std::string(inner.substr(pos, 2));
+        pos += 2;
+    } else {
+        return false;
+    }
+    while (pos < inner.size() && isWhitespace(inner[pos]))
+        ++pos;
+
+    if (pos < inner.size() && (inner[pos] == '"' || inner[pos] == '\'')) {
+        size_t close = inner.find(inner[pos], pos + 1);
+        if (close == std::string_view::npos)
+            return false;
+        out.value = std::string(inner.substr(pos + 1, close - pos - 1));
+    } else {
+        out.value = readIdent(inner, pos);
+    }
+    return true; // a trailing " i" / " s" flag is ignored
+}
+
+bool parseCompound(std::string_view text, size_t& pos, std::vector<SimpleSelector>& parts)
+{
+    size_t start = pos;
+    while (pos < text.size()) {
+        char c = text[pos];
+        if (isWhitespace(c) || c == '>' || c == '+' || c == '~')
+            break;
+
+        if (c == '*') {
+            parts.push_back({});
+            ++pos;
+        } else if (c == '#' || c == '.') {
+            ++pos;
+            std::string name = readIdent(text, pos);
+            if (name.empty())
+                return false;
+            auto type = c == '#' ? SimpleSelector::Type::Id : SimpleSelector::Type::Class;
+            parts.push_back({ type, std::move(name), {}, {}, {} });
+        } else if (c == '[') {
+            size_t close = findTopLevel(text, pos + 1, "]");
+            if (close == std::string_view::npos)
+                return false;
+            SimpleSelector attribute;
+            if (!parseAttribute(text.substr(pos + 1, close - pos - 1), attribute))
+                return false;
+            parts.push_back(std::move(attribute));
+            pos = close + 1;
+        } else if (c == ':') {
+            if (!parsePseudo(text, pos, parts))
+                return false;
+        } else if (isIdentChar(c) && pos == start) {
+            parts.push_back({ SimpleSelector::Type::Tag, lowercase(readIdent(text, pos)), {}, {}, {} });
+        } else {
+            return false;
+        }
+    }
+    return pos > start;
+}
+
+void specificityOf(const std::vector<SimpleSelector>& parts, uint32_t& ids, uint32_t& classes, uint32_t& tags)
+{
+    for (const auto& part : parts) {
+        switch (part.type) {
+        case SimpleSelector::Type::Id: ++ids; break;
+        case SimpleSelector::Type::Class:
+        case SimpleSelector::Type::Attribute: ++classes; break;
+        case SimpleSelector::Type::Tag: ++tags; break;
+        case SimpleSelector::Type::PseudoClass:
+            if (part.name == "not")
+                specificityOf(part.argument, ids, classes, tags);
+            else
+                ++classes;
+            break;
+        case SimpleSelector::Type::Universal: break;
+        }
+    }
+}
+
+void parseRules(std::string_view css, int viewportWidth, Stylesheet& sheet)
+{
+    size_t pos = 0;
+    while (pos < css.size()) {
+        while (pos < css.size() && isWhitespace(css[pos]))
+            ++pos;
+        if (pos >= css.size())
+            break;
+
+        size_t open = findTopLevel(css, pos, css[pos] == '@' ? "{;" : "{");
+        if (open == std::string_view::npos)
+            break;
+        std::string_view prelude = trim(css.substr(pos, open - pos));
+        if (css[open] == ';') { // @import, @charset, ...
+            pos = open + 1;
+            continue;
+        }
+        size_t close = findTopLevel(css, open + 1, "}");
+        size_t blockEnd = close == std::string_view::npos ? css.size() : close;
+        std::string_view block = css.substr(open + 1, blockEnd - open - 1);
+        pos = close == std::string_view::npos ? css.size() : close + 1;
+
+        if (prelude.starts_with('@')) {
+            size_t i = 1;
+            std::string name = lowercase(readIdent(prelude, i));
+            bool include = (name == "media" && mediaApplies(prelude.substr(i), viewportWidth))
+                || name == "supports" || name == "layer";
+            if (include)
+                parseRules(block, viewportWidth, sheet);
+            continue;
+        }
+
+        Rule rule;
+        bool valid = true;
+        for (std::string_view text : splitTopLevel(prelude, ',')) {
+            auto selector = parseSelector(text);
+            if (!selector) {
+                valid = false; // one bad selector invalidates the whole rule
+                break;
+            }
+            rule.selectors.push_back(std::move(*selector));
+        }
+        if (!valid)
+            continue;
+        rule.declarations = parseDeclarations(block);
+        if (!rule.declarations.empty())
+            sheet.rules.push_back(std::move(rule));
+    }
+}
+
+} // namespace
+
+std::optional<Selector> parseSelector(std::string_view text)
+{
+    text = trim(text);
+    Selector selector;
+    Combinator pending = Combinator::None;
+    size_t pos = 0;
+
+    while (pos < text.size()) {
+        bool sawWhitespace = false;
+        while (pos < text.size() && isWhitespace(text[pos])) {
+            ++pos;
+            sawWhitespace = true;
+        }
+        if (pos >= text.size())
+            break;
+
+        char c = text[pos];
+        if (c == '>' || c == '+' || c == '~') {
+            if (selector.compounds.empty() || pending != Combinator::None)
+                return std::nullopt;
+            pending = c == '>' ? Combinator::Child : c == '+' ? Combinator::NextSibling : Combinator::SubsequentSibling;
+            ++pos;
+            continue;
+        }
+        if (sawWhitespace && !selector.compounds.empty() && pending == Combinator::None)
+            pending = Combinator::Descendant;
+
+        CompoundSelector compound;
+        compound.combinator = pending;
+        if (!parseCompound(text, pos, compound.parts))
+            return std::nullopt;
+        selector.compounds.push_back(std::move(compound));
+        pending = Combinator::None;
+    }
+
+    if (selector.compounds.empty() || pending != Combinator::None)
+        return std::nullopt;
+
+    uint32_t ids = 0, classes = 0, tags = 0;
+    for (const auto& compound : selector.compounds)
+        specificityOf(compound.parts, ids, classes, tags);
+    selector.specificity = (std::min(ids, 1023u) << 20) | (std::min(classes, 1023u) << 10) | std::min(tags, 1023u);
+    return selector;
+}
+
+std::vector<Declaration> parseDeclarations(std::string_view block)
+{
+    std::vector<Declaration> declarations;
+    for (std::string_view item : splitTopLevel(block, ';')) {
+        size_t colon = item.find(':');
+        if (colon == std::string_view::npos)
+            continue;
+        std::string name = lowercase(trim(item.substr(0, colon)));
+        if (name.empty() || !std::all_of(name.begin(), name.end(), isIdentChar))
+            continue;
+
+        std::string_view value = trim(item.substr(colon + 1));
+        bool important = false;
+        if (size_t bang = value.rfind('!'); bang != std::string_view::npos
+            && lowercase(trim(value.substr(bang + 1))) == "important") {
+            important = true;
+            value = trim(value.substr(0, bang));
+        }
+        if (value.empty())
+            continue;
+        declarations.push_back({ std::move(name), std::string(value), important });
+    }
+    return declarations;
+}
+
+Stylesheet parseStylesheet(std::string_view css, int viewportWidth)
+{
+    Stylesheet sheet;
+    std::string clean = stripComments(css);
+    parseRules(clean, viewportWidth, sheet);
+    return sheet;
+}
+
+} // namespace talon::css

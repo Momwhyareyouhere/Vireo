@@ -1,0 +1,53 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace talon::css {
+
+struct SimpleSelector {
+    enum class Type { Universal, Tag, Id, Class, Attribute, PseudoClass };
+
+    Type type = Type::Universal;
+    std::string name;  // tag, id, class, attribute or pseudo-class name
+    std::string value; // attribute value
+    std::string op;    // attribute operator: "", "=", "~=", "^=", "$=", "*=", "|="
+    std::vector<SimpleSelector> argument; // for :not(...)
+};
+
+enum class Combinator { None, Descendant, Child, NextSibling, SubsequentSibling };
+
+struct CompoundSelector {
+    Combinator combinator = Combinator::None; // relation to the previous compound
+    std::vector<SimpleSelector> parts;
+};
+
+struct Selector {
+    std::vector<CompoundSelector> compounds; // left to right
+    uint32_t specificity = 0;                // (ids << 20) | (classes << 10) | tags
+};
+
+struct Declaration {
+    std::string property; // lowercase
+    std::string value;
+    bool important = false;
+};
+
+struct Rule {
+    std::vector<Selector> selectors;
+    std::vector<Declaration> declarations;
+};
+
+struct Stylesheet {
+    std::vector<Rule> rules;
+};
+
+// `viewportWidth` decides which @media (min-width/max-width) blocks apply.
+Stylesheet parseStylesheet(std::string_view css, int viewportWidth = 1280);
+std::vector<Declaration> parseDeclarations(std::string_view block);
+std::optional<Selector> parseSelector(std::string_view text);
+
+} // namespace talon::css

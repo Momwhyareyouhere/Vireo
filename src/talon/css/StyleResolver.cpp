@@ -1,0 +1,697 @@
+#include "talon/css/StyleResolver.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <format>
+#include <ostream>
+
+namespace talon::css {
+
+using dom::Element;
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Selector matching
+// ---------------------------------------------------------------------------
+
+const Element* parentElement(const Element& element)
+{
+    const dom::Node* parent = element.parent();
+    return parent && parent->isElement() ? static_cast<const Element*>(parent) : nullptr;
+}
+
+const Element* siblingElement(const Element& element, bool previous)
+{
+    const dom::Node* parent = element.parent();
+    if (!parent)
+        return nullptr;
+    const auto& siblings = parent->children();
+    auto it = std::find_if(siblings.begin(), siblings.end(), [&](const auto& c) { return c.get() == &element; });
+    if (previous) {
+        while (it != siblings.begin()) {
+            --it;
+            if ((*it)->isElement())
+                return static_cast<const Element*>(it->get());
+        }
+    } else {
+        while (it != siblings.end() && ++it != siblings.end()) {
+            if ((*it)->isElement())
+                return static_cast<const Element*>(it->get());
+        }
+    }
+    return nullptr;
+}
+
+bool isWhitespace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+
+// Calls `fn` for each whitespace-separated word.
+template <typename Fn>
+void forEachWord(std::string_view s, Fn fn)
+{
+    size_t pos = 0;
+    while (pos < s.size()) {
+        while (pos < s.size() && isWhitespace(s[pos]))
+            ++pos;
+        size_t start = pos;
+        while (pos < s.size() && !isWhitespace(s[pos]))
+            ++pos;
+        if (pos > start)
+            fn(s.substr(start, pos - start));
+    }
+}
+
+bool containsWord(std::string_view list, std::string_view word)
+{
+    bool found = false;
+    forEachWord(list, [&](std::string_view w) { found = found || w == word; });
+    return found;
+}
+
+bool matchesSimple(const SimpleSelector& s, const Element& e)
+{
+    using Type = SimpleSelector::Type;
+    switch (s.type) {
+    case Type::Universal:
+        return true;
+    case Type::Tag:
+        return e.tagName() == s.name;
+    case Type::Id: {
+        const std::string* id = e.getAttribute("id");
+        return id && *id == s.name;
+    }
+    case Type::Class:
+        return e.hasClass(s.name);
+    case Type::Attribute: {
+        const std::string* value = e.getAttribute(s.name);
+        if (!value)
+            return false;
+        const std::string& v = *value;
+        if (s.op.empty())
+            return true;
+        if (s.op == "=")
+            return v == s.value;
+        if (s.op == "~=")
+            return containsWord(v, s.value);
+        if (s.op == "|=")
+            return v == s.value || v.starts_with(s.value + "-");
+        if (s.value.empty())
+            return false;
+        if (s.op == "^=")
+            return v.starts_with(s.value);
+        if (s.op == "$=")
+            return v.ends_with(s.value);
+        if (s.op == "*=")
+            return v.find(s.value) != std::string::npos;
+        return false;
+    }
+    case Type::PseudoClass:
+        if (s.name == "first-child")
+            return !siblingElement(e, true);
+        if (s.name == "last-child")
+            return !siblingElement(e, false);
+        if (s.name == "only-child")
+            return !siblingElement(e, true) && !siblingElement(e, false);
+        if (s.name == "root")
+            return e.parent() && e.parent()->type() == dom::NodeType::Document;
+        if (s.name == "empty")
+            return std::all_of(e.children().begin(), e.children().end(), [](const auto& c) {
+                return c->type() == dom::NodeType::Comment
+                    || (c->isText() && static_cast<const dom::Text&>(*c).data().empty());
+            });
+        if (s.name == "link" || s.name == "any-link")
+            return (e.tagName() == "a" || e.tagName() == "area") && e.hasAttribute("href");
+        if (s.name == "not")
+            return !std::all_of(s.argument.begin(), s.argument.end(), [&](const auto& a) { return matchesSimple(a, e); });
+        return false; // "never" and anything unsupported
+    }
+    return false;
+}
+
+bool matchesCompound(const CompoundSelector& compound, const Element& e)
+{
+    return std::all_of(compound.parts.begin(), compound.parts.end(), [&](const auto& s) { return matchesSimple(s, e); });
+}
+
+// Matches right to left: compound `i` against `e`, then walks the tree.
+bool matchesFrom(const Selector& selector, size_t i, const Element& e)
+{
+    const CompoundSelector& compound = selector.compounds[i];
+    if (!matchesCompound(compound, e))
+        return false;
+    if (i == 0)
+        return true;
+
+    switch (compound.combinator) {
+    case Combinator::Child: {
+        const Element* parent = parentElement(e);
+        return parent && matchesFrom(selector, i - 1, *parent);
+    }
+    case Combinator::Descendant:
+        for (const Element* a = parentElement(e); a; a = parentElement(*a)) {
+            if (matchesFrom(selector, i - 1, *a))
+                return true;
+        }
+        return false;
+    case Combinator::NextSibling: {
+        const Element* previous = siblingElement(e, true);
+        return previous && matchesFrom(selector, i - 1, *previous);
+    }
+    case Combinator::SubsequentSibling:
+        for (const Element* s = siblingElement(e, true); s; s = siblingElement(*s, true)) {
+            if (matchesFrom(selector, i - 1, *s))
+                return true;
+        }
+        return false;
+    case Combinator::None:
+        return false;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Cascade helpers
+// ---------------------------------------------------------------------------
+
+bool isInherited(std::string_view property)
+{
+    static constexpr std::string_view inherited[] = {
+        "border-collapse", "border-spacing", "caption-side", "color", "color-scheme", "cursor", "direction",
+        "empty-cells", "font-family", "font-size", "font-style", "font-variant", "font-weight", "letter-spacing",
+        "line-height", "list-style-image", "list-style-position", "list-style-type", "quotes", "tab-size",
+        "text-align", "text-indent", "text-transform", "visibility", "white-space", "word-break", "word-spacing",
+        "overflow-wrap",
+    };
+    return std::find(std::begin(inherited), std::end(inherited), property) != std::end(inherited);
+}
+
+std::string lowercase(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + ('a' - 'A'));
+    }
+    return out;
+}
+
+// Splits a value on top-level whitespace: "1px solid rgb(0, 0, 0)" -> 3 parts.
+std::vector<std::string> splitValue(std::string_view value)
+{
+    std::vector<std::string> parts;
+    std::string current;
+    int depth = 0;
+    for (char c : value) {
+        if (c == '(')
+            ++depth;
+        else if (c == ')' && depth > 0)
+            --depth;
+        if (isWhitespace(c) && depth == 0) {
+            if (!current.empty())
+                parts.push_back(std::move(current));
+            current.clear();
+        } else {
+            current += c;
+        }
+    }
+    if (!current.empty())
+        parts.push_back(std::move(current));
+    return parts;
+}
+
+void setBox(PropertyMap& style, std::string_view prefix, std::string_view suffix, std::string_view value)
+{
+    auto v = splitValue(value);
+    if (v.empty() || v.size() > 4)
+        return;
+    const std::string& top = v[0];
+    const std::string& right = v.size() > 1 ? v[1] : top;
+    const std::string& bottom = v.size() > 2 ? v[2] : top;
+    const std::string& left = v.size() > 3 ? v[3] : right;
+    auto key = [&](std::string_view side) { return std::string(prefix) + "-" + std::string(side) + std::string(suffix); };
+    style[key("top")] = top;
+    style[key("right")] = right;
+    style[key("bottom")] = bottom;
+    style[key("left")] = left;
+}
+
+bool isBorderStyle(std::string_view v)
+{
+    for (std::string_view s : { "none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset" }) {
+        if (v == s)
+            return true;
+    }
+    return false;
+}
+
+void setBorderSide(PropertyMap& style, std::string_view side, std::string_view value)
+{
+    std::string width = "medium", borderStyle = "none", color = "currentcolor";
+    for (const std::string& part : splitValue(value)) {
+        std::string l = lowercase(part);
+        if (isBorderStyle(l))
+            borderStyle = l;
+        else if ((l[0] >= '0' && l[0] <= '9') || l[0] == '.' || l == "thin" || l == "medium" || l == "thick")
+            width = l;
+        else
+            color = part;
+    }
+    std::string base = "border-" + std::string(side);
+    style[base + "-width"] = width;
+    style[base + "-style"] = borderStyle;
+    style[base + "-color"] = color;
+}
+
+bool isFontSizeToken(std::string_view t)
+{
+    for (std::string_view k : { "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger" }) {
+        if (t == k)
+            return true;
+    }
+    return !t.empty() && ((t[0] >= '0' && t[0] <= '9') || t[0] == '.');
+}
+
+// font: [style] [variant] [weight] size[/line-height] family
+void setFont(PropertyMap& style, std::string_view value)
+{
+    auto parts = splitValue(value);
+    std::string fontStyle = "normal", weight = "normal", variant = "normal", lineHeight = "normal";
+    size_t i = 0;
+    for (; i < parts.size(); ++i) {
+        std::string l = lowercase(parts[i]);
+        if (isFontSizeToken(l) && !(l.size() == 3 && l[1] == '0' && l[2] == '0')) // 400 is a weight
+            break;
+        if (l == "italic" || l == "oblique")
+            fontStyle = l;
+        else if (l == "small-caps")
+            variant = l;
+        else if (l == "bold" || l == "bolder" || l == "lighter" || (l.size() == 3 && l[1] == '0' && l[2] == '0'))
+            weight = l;
+        else if (l != "normal")
+            return; // system font keywords (caption, menu...) and garbage: ignore
+    }
+    if (i >= parts.size())
+        return;
+
+    std::string size = parts[i++];
+    if (size_t slash = size.find('/'); slash != std::string::npos) {
+        lineHeight = size.substr(slash + 1);
+        size = size.substr(0, slash);
+    }
+    if (i < parts.size() && parts[i].starts_with('/')) {
+        lineHeight = parts[i].size() > 1 ? parts[i].substr(1) : (i + 1 < parts.size() ? parts[++i] : lineHeight);
+        ++i;
+    }
+    std::string family;
+    for (; i < parts.size(); ++i)
+        family += (family.empty() ? "" : " ") + parts[i];
+    if (family.empty())
+        return;
+
+    style["font-style"] = fontStyle;
+    style["font-variant"] = variant;
+    style["font-weight"] = weight;
+    style["font-size"] = size;
+    style["line-height"] = lineHeight;
+    style["font-family"] = family;
+}
+
+void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std::string& name, const std::string& value)
+{
+    std::string keyword = lowercase(value);
+    if (keyword == "inherit" || (keyword == "unset" && isInherited(name))) {
+        const std::string* inherited = parent ? parent->get(name) : nullptr;
+        if (inherited)
+            style[name] = *inherited;
+        else
+            style.erase(name);
+        return;
+    }
+    if (keyword == "initial" || keyword == "unset" || keyword == "revert") {
+        style.erase(name);
+        return;
+    }
+
+    if (name == "margin" || name == "padding") {
+        setBox(style, name, "", value);
+    } else if (name == "border-width" || name == "border-style" || name == "border-color") {
+        setBox(style, "border", name.substr(6), value);
+    } else if (name == "border") {
+        for (std::string_view side : { "top", "right", "bottom", "left" })
+            setBorderSide(style, side, value);
+    } else if (name == "border-top" || name == "border-right" || name == "border-bottom" || name == "border-left") {
+        setBorderSide(style, std::string_view(name).substr(7), value);
+    } else if (name == "font") {
+        setFont(style, value);
+    } else if (name == "background") {
+        style[name] = value;
+        // Pull out the color: "#fff", "red", "rgb(...) url(x.png) no-repeat".
+        for (const std::string& part : splitValue(value)) {
+            std::string l = lowercase(part);
+            if (l.starts_with('#') || l.starts_with("rgb") || l.starts_with("hsl")
+                || (splitValue(value).size() == 1 && !l.starts_with("url(") && l != "none")) {
+                style["background-color"] = part;
+                break;
+            }
+        }
+    } else {
+        style[name] = value;
+    }
+}
+
+// Resolves a font-size value to px, relative to the parent's font size.
+double resolveFontSize(std::string_view value, double parentPx)
+{
+    std::string v = lowercase(value);
+    static const std::pair<std::string_view, double> keywords[] = {
+        { "xx-small", 9 }, { "x-small", 10 }, { "small", 13 }, { "medium", 16 },
+        { "large", 18 }, { "x-large", 24 }, { "xx-large", 32 }, { "xxx-large", 48 },
+    };
+    for (auto [name, px] : keywords) {
+        if (v == name)
+            return px;
+    }
+    if (v == "smaller")
+        return parentPx / 1.2;
+    if (v == "larger")
+        return parentPx * 1.2;
+
+    double number = 0;
+    auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), number);
+    if (error != std::errc())
+        return parentPx; // calc(), var() leftovers, garbage: keep the parent size
+    std::string_view unit(end, static_cast<size_t>(v.data() + v.size() - end));
+    if (unit == "px" || (unit.empty() && number == 0))
+        return number;
+    if (unit == "em")
+        return number * parentPx;
+    if (unit == "rem")
+        return number * 16;
+    if (unit == "%")
+        return number * parentPx / 100;
+    if (unit == "pt")
+        return number * 4 / 3;
+    if (unit == "ex" || unit == "ch")
+        return number * parentPx / 2;
+    if (unit == "vw")
+        return number * 1280 / 100;
+    if (unit == "vh")
+        return number * 720 / 100;
+    return parentPx;
+}
+
+std::string formatPx(double px)
+{
+    return std::format("{}px", std::round(px * 100) / 100);
+}
+
+// Replaces var(--name, fallback) with custom property values.
+std::string substituteVariables(std::string_view value, const PropertyMap* variables, int depth = 0)
+{
+    std::string out;
+    size_t pos = 0;
+    while (pos < value.size()) {
+        size_t start = value.find("var(", pos);
+        if (start == std::string_view::npos || depth > 8) {
+            out.append(value.substr(pos));
+            break;
+        }
+        out.append(value.substr(pos, start - pos));
+
+        // Find the matching ')'.
+        size_t i = start + 4;
+        int nesting = 1;
+        for (; i < value.size() && nesting > 0; ++i) {
+            if (value[i] == '(')
+                ++nesting;
+            else if (value[i] == ')')
+                --nesting;
+        }
+        std::string_view inside = value.substr(start + 4, i - start - 5);
+        size_t comma = inside.find(',');
+        std::string name(inside.substr(0, comma));
+        name.erase(std::remove_if(name.begin(), name.end(), isWhitespace), name.end());
+
+        std::string replacement;
+        auto it = variables ? variables->find(name) : PropertyMap::const_iterator {};
+        if (variables && it != variables->end())
+            replacement = it->second;
+        else if (comma != std::string_view::npos)
+            replacement = std::string(inside.substr(comma + 1));
+        out += substituteVariables(replacement, variables, depth + 1);
+        pos = i;
+    }
+    // Trim the whitespace a fallback like "var(--x, red)" leaves behind.
+    size_t first = out.find_first_not_of(" \t\n");
+    size_t last = out.find_last_not_of(" \t\n");
+    return first == std::string::npos ? std::string {} : out.substr(first, last - first + 1);
+}
+
+} // namespace
+
+bool matches(const Selector& selector, const Element& element)
+{
+    return !selector.compounds.empty() && matchesFrom(selector, selector.compounds.size() - 1, element);
+}
+
+StyleResolver::StyleResolver()
+{
+    addStylesheet(parseStylesheet(defaultStylesheet()), Origin::UserAgent);
+}
+
+void StyleResolver::addStylesheet(Stylesheet sheet, Origin origin)
+{
+    m_sheets.push_back(std::make_unique<Stylesheet>(std::move(sheet)));
+    for (const Rule& rule : m_sheets.back()->rules)
+        index(rule, origin);
+}
+
+void StyleResolver::index(const Rule& rule, Origin origin)
+{
+    size_t order = m_ruleCount++;
+    for (const Selector& selector : rule.selectors) {
+        Entry entry { &selector, &rule, origin, order };
+        const auto& rightmost = selector.compounds.back().parts;
+        auto find = [&](SimpleSelector::Type type) {
+            return std::find_if(rightmost.begin(), rightmost.end(), [&](const auto& s) { return s.type == type; });
+        };
+        // :hover, ::before etc. can't match yet: don't even index them.
+        bool canMatch = std::none_of(selector.compounds.begin(), selector.compounds.end(), [](const auto& compound) {
+            return std::any_of(compound.parts.begin(), compound.parts.end(), [](const auto& s) { return s.name == "never" && s.type == SimpleSelector::Type::PseudoClass; });
+        });
+        if (!canMatch)
+            continue;
+
+        if (auto id = find(SimpleSelector::Type::Id); id != rightmost.end())
+            m_byId[id->name].push_back(entry);
+        else if (auto cls = find(SimpleSelector::Type::Class); cls != rightmost.end())
+            m_byClass[cls->name].push_back(entry);
+        else if (auto tag = find(SimpleSelector::Type::Tag); tag != rightmost.end())
+            m_byTag[tag->name].push_back(entry);
+        else if (auto attribute = find(SimpleSelector::Type::Attribute); attribute != rightmost.end())
+            m_byAttribute[attribute->name].push_back(entry);
+        else
+            m_universal.push_back(entry);
+    }
+}
+
+ComputedStyle StyleResolver::computeStyle(const Element& element, const ComputedStyle* parent) const
+{
+    ComputedStyle computed;
+    PropertyMap& style = computed.properties;
+    if (parent) {
+        for (const auto& [name, value] : parent->properties) {
+            if (isInherited(name))
+                style.emplace(name, value);
+        }
+        computed.variables = parent->variables;
+    }
+
+    // Collect every declaration that applies, with its cascade priority.
+    struct Match {
+        const Declaration* declaration;
+        int level; // UA < author < inline < author !important < inline !important < UA !important
+        uint32_t specificity;
+        size_t order;
+    };
+    std::vector<Match> found;
+
+    auto consider = [&](const std::vector<Entry>& entries) {
+        for (const Entry& entry : entries) {
+            if (!matches(*entry.selector, element))
+                continue;
+            for (const Declaration& d : entry.rule->declarations) {
+                int level = entry.origin == Origin::UserAgent ? (d.important ? 5 : 0) : (d.important ? 3 : 1);
+                found.push_back({ &d, level, entry.selector->specificity, entry.order });
+            }
+        }
+    };
+    auto lookup = [&](const auto& map, const std::string& key) {
+        if (auto it = map.find(key); it != map.end())
+            consider(it->second);
+    };
+
+    if (const std::string* id = element.getAttribute("id"))
+        lookup(m_byId, *id);
+    for (const std::string& c : element.classList())
+        lookup(m_byClass, c);
+    lookup(m_byTag, element.tagName());
+    if (!m_byAttribute.empty()) {
+        for (const auto& attribute : element.attributes())
+            lookup(m_byAttribute, attribute.name);
+    }
+    consider(m_universal);
+
+    std::vector<Declaration> inlineDeclarations;
+    if (const std::string* inlineStyle = element.getAttribute("style")) {
+        inlineDeclarations = parseDeclarations(*inlineStyle);
+        for (const Declaration& d : inlineDeclarations)
+            found.push_back({ &d, d.important ? 4 : 2, UINT32_MAX, SIZE_MAX });
+    }
+
+    std::stable_sort(found.begin(), found.end(), [](const Match& a, const Match& b) {
+        if (a.level != b.level)
+            return a.level < b.level;
+        if (a.specificity != b.specificity)
+            return a.specificity < b.specificity;
+        return a.order < b.order;
+    });
+    std::shared_ptr<PropertyMap> ownVariables;
+    for (const Match& m : found) {
+        const std::string& name = m.declaration->property;
+        if (name.starts_with("--")) {
+            if (!ownVariables) // copy-on-write: only elements that define variables pay for a copy
+                ownVariables = computed.variables ? std::make_shared<PropertyMap>(*computed.variables) : std::make_shared<PropertyMap>();
+            (*ownVariables)[name] = m.declaration->value;
+        } else {
+            applyDeclaration(style, parent, name, m.declaration->value);
+        }
+    }
+    if (ownVariables)
+        computed.variables = std::move(ownVariables);
+
+    for (auto& [name, value] : style) {
+        if (value.find("var(") != std::string::npos)
+            value = substituteVariables(value, computed.variables.get());
+    }
+
+    // font-size is computed to px so that "em" doesn't compound when inherited.
+    double parentPx = 16;
+    const std::string* parentFontSize = parent ? parent->get("font-size") : nullptr;
+    if (parentFontSize)
+        parentPx = resolveFontSize(*parentFontSize, 16);
+    auto fontSize = style.find("font-size");
+    bool ownFontSize = fontSize != style.end() && (!parentFontSize || *parentFontSize != fontSize->second);
+    if (fontSize == style.end())
+        style["font-size"] = formatPx(parentPx);
+    else if (ownFontSize)
+        fontSize->second = formatPx(resolveFontSize(fontSize->second, parentPx));
+    return computed;
+}
+
+std::unique_ptr<StyledNode> StyleResolver::build(const dom::Node& node, const ComputedStyle* parent) const
+{
+    auto styled = std::make_unique<StyledNode>();
+    styled->node = &node;
+    if (node.isElement()) {
+        styled->style = computeStyle(static_cast<const Element&>(node), parent);
+        if (const std::string* display = styled->style.get("display"); display && *display == "none")
+            return nullptr;
+    }
+
+    for (const auto& child : node.children()) {
+        if (child->isElement()) {
+            if (auto c = build(*child, &styled->style))
+                styled->children.push_back(std::move(c));
+        } else if (child->isText()) {
+            auto text = std::make_unique<StyledNode>();
+            text->node = child.get();
+            styled->children.push_back(std::move(text));
+        }
+    }
+    return styled;
+}
+
+std::unique_ptr<StyledNode> StyleResolver::resolve(const dom::Document& document) const
+{
+    const Element* root = document.documentElement();
+    return root ? build(*root, nullptr) : nullptr;
+}
+
+void dumpStyledTree(const StyledNode& node, std::ostream& out, const ComputedStyle* parent, int depth)
+{
+    std::string indent(static_cast<size_t>(depth) * 2, ' ');
+    if (node.node->isText()) {
+        const std::string& data = static_cast<const dom::Text*>(node.node)->data();
+        if (data.find_first_not_of(" \t\n\r\f") == std::string::npos)
+            return;
+        std::string text;
+        for (char c : data)
+            text += (c == '\n' || c == '\t') ? ' ' : c;
+        if (text.size() > 60)
+            text = text.substr(0, 57) + "...";
+        out << indent << '"' << text << "\"\n";
+        return;
+    }
+
+    out << indent << '<' << static_cast<const Element*>(node.node)->tagName() << '>';
+    for (const auto& [name, value] : node.style.properties) {
+        if (const std::string* inherited = parent ? parent->get(name) : nullptr; inherited && *inherited == value)
+            continue;
+        out << ' ' << name << ": " << value << ';';
+    }
+    out << '\n';
+    for (const auto& child : node.children)
+        dumpStyledTree(*child, out, &node.style, depth + 1);
+}
+
+const char* defaultStylesheet()
+{
+    return R"CSS(
+html, body, address, blockquote, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption, figure,
+footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, p, plaintext,
+pre, search, section, article, aside, summary, ul, xmp, optgroup { display: block }
+head, script, style, title, meta, link, base, template, area, datalist, param, source, track, [hidden] { display: none }
+li { display: list-item }
+table { display: table; border-spacing: 2px; border-collapse: separate; text-indent: 0 }
+caption { display: table-caption; text-align: center }
+thead { display: table-header-group } tbody { display: table-row-group } tfoot { display: table-footer-group }
+tr { display: table-row } col { display: table-column } colgroup { display: table-column-group }
+td, th { display: table-cell; padding: 1px } th { font-weight: bold; text-align: center }
+button, input, select, textarea, img, video, iframe { display: inline-block }
+
+html { color: black; font-family: serif; font-size: medium; line-height: normal }
+body { margin: 8px }
+p, dl, pre, listing, xmp, plaintext { margin: 1em 0 }
+blockquote, figure { margin: 1em 40px }
+h1 { font-size: 2em; margin: 0.67em 0; font-weight: bold }
+h2 { font-size: 1.5em; margin: 0.83em 0; font-weight: bold }
+h3 { font-size: 1.17em; margin: 1em 0; font-weight: bold }
+h4 { font-size: 1em; margin: 1.33em 0; font-weight: bold }
+h5 { font-size: 0.83em; margin: 1.67em 0; font-weight: bold }
+h6 { font-size: 0.67em; margin: 2.33em 0; font-weight: bold }
+ul, ol, menu, dir { margin: 1em 0; padding-left: 40px }
+ul, menu, dir { list-style-type: disc } ol { list-style-type: decimal }
+ul ul, ol ul, ul ol, ol ol { margin-top: 0; margin-bottom: 0 }
+ul ul, ol ul { list-style-type: circle }
+dd { margin-left: 40px }
+hr { margin: 0.5em auto; border: 1px inset gray }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove gray }
+
+b, strong, legend { font-weight: bold }
+i, em, cite, var, dfn, address { font-style: italic }
+pre, code, kbd, samp, tt, listing, xmp, plaintext { font-family: monospace }
+pre, listing, xmp, plaintext { white-space: pre }
+a:any-link { color: #0000ee; text-decoration: underline; cursor: pointer }
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+small { font-size: smaller } big { font-size: larger }
+sub { vertical-align: sub; font-size: smaller } sup { vertical-align: super; font-size: smaller }
+center { text-align: center }
+mark { background-color: yellow; color: black }
+)CSS";
+}
+
+} // namespace talon::css

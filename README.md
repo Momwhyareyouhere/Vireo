@@ -11,6 +11,7 @@ src/talon/     the engine (no UI, no platform code)
   html/        HTML tokenizer + tree builder
   net/         URL parser, TCP/TLS connections, HTTP/1.1 client, loader
   text/        character encodings (UTF-8, windows-1252)
+  css/         CSS parser, selector matching, cascade, default stylesheet
 src/vireo/     the browser application
 tests/         engine tests and sample pages
 ```
@@ -26,6 +27,7 @@ ctest --test-dir build                        # run tests
 ./build/vireo example.com                     # load a page, print its DOM tree
 ./build/vireo --headers --time https://en.wikipedia.org/wiki/Kestrel
 ./build/vireo --source example.com            # print the page source
+./build/vireo --style example.com             # print the styled tree (computed CSS)
 ./build/vireo tests/pages/hello.html          # local files work too
 ```
 
@@ -34,7 +36,8 @@ ctest --test-dir build                        # run tests
 1. **HTML → DOM** ✅ tokenizer, entities, implied tags, raw text, error recovery
 2. **Networking** ✅ URL parser, HTTP/1.1 client, HTTPS with certificate checks
    (OpenSSL), redirects, chunked bodies, gzip/deflate, charset detection
-3. **CSS**: parser, selectors, cascade & inheritance → styled tree
+3. **CSS** ✅ parser, @media, selectors & combinators, specificity, !important,
+   inline styles, inheritance, shorthands, var(), em/rem/% font sizes
 4. **Layout**: block and inline formatting, text shaping (HarfBuzz + FreeType)
 5. **Paint + window**: draw to a window (SDL3), scrolling, clicking links
 6. **Browser UI**: address bar, tabs, history, keyboard-first controls, config file
@@ -45,6 +48,9 @@ ctest --test-dir build                        # run tests
 
 Networking: no connection reuse (keep-alive), HTTP/2, cookies, caching, proxies,
 Brotli, or data: URLs yet. Encodings beyond UTF-8 and windows-1252.
+
+CSS: :nth-child/:is/:where/:has, @import, calc(), units other than for font-size
+(resolved at layout), Bloom-filtered descendant matching, parallel stylesheet loading.
 
 HTML parser: table/select insertion modes (no implied `<tbody>`), the adoption agency algorithm
 for misnested formatting tags, foster parenting, SVG/MathML, `<template>`, and the

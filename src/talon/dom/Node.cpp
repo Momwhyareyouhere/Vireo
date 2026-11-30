@@ -18,10 +18,43 @@ void Element::setAttribute(std::string_view name, std::string value)
     for (auto& attribute : m_attributes) {
         if (attribute.name == name) {
             attribute.value = std::move(value);
+            if (name == "class")
+                updateClassList();
             return;
         }
     }
     m_attributes.push_back({ std::string(name), std::move(value) });
+    if (name == "class")
+        updateClassList();
+}
+
+bool Element::hasClass(std::string_view name) const
+{
+    for (const auto& c : m_classList) {
+        if (c == name)
+            return true;
+    }
+    return false;
+}
+
+void Element::updateClassList()
+{
+    m_classList.clear();
+    const std::string* classes = getAttribute("class");
+    if (!classes)
+        return;
+    std::string_view s = *classes;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t start = s.find_first_not_of(" \t\n\r\f", pos);
+        if (start == std::string_view::npos)
+            break;
+        size_t end = s.find_first_of(" \t\n\r\f", start);
+        if (end == std::string_view::npos)
+            end = s.size();
+        m_classList.emplace_back(s.substr(start, end - start));
+        pos = end;
+    }
 }
 
 Element* Document::documentElement() const

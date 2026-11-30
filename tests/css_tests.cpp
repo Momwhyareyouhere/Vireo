@@ -1,0 +1,185 @@
+#include <string>
+
+#include "Test.h"
+#include "talon/css/StyleResolver.h"
+#include "talon/html/Parser.h"
+
+using namespace talon;
+using test::expect;
+using test::expectEqual;
+
+namespace {
+
+const dom::Element* findById(const dom::Node& node, std::string_view id)
+{
+    if (node.isElement()) {
+        const auto& e = static_cast<const dom::Element&>(node);
+        if (const std::string* v = e.getAttribute("id"); v && *v == id)
+            return &e;
+    }
+    for (const auto& child : node.children()) {
+        if (auto found = findById(*child, id))
+            return found;
+    }
+    return nullptr;
+}
+
+const css::StyledNode* findStyled(const css::StyledNode& node, const dom::Node* target)
+{
+    if (node.node == target)
+        return &node;
+    for (const auto& child : node.children) {
+        if (auto found = findStyled(*child, target))
+            return found;
+    }
+    return nullptr;
+}
+
+// Parses `html`, applies `css`, and returns property `name` of element #id.
+std::string styleOf(std::string_view html, std::string_view css, std::string_view id, std::string_view name)
+{
+    auto document = html::Parser(html).parse();
+    css::StyleResolver resolver;
+    resolver.addStylesheet(css::parseStylesheet(css));
+    auto tree = resolver.resolve(*document);
+    const dom::Element* element = findById(*document, id);
+    const css::StyledNode* styled = element && tree ? findStyled(*tree, element) : nullptr;
+    if (!styled)
+        return "<not rendered>";
+    const std::string* value = styled->style.get(name);
+    return value ? *value : "<unset>";
+}
+
+bool selectorMatches(std::string_view html, std::string_view selector, std::string_view id)
+{
+    auto document = html::Parser(html).parse();
+    auto parsed = css::parseSelector(selector);
+    const dom::Element* element = findById(*document, id);
+    return parsed && element && css::matches(*parsed, *element);
+}
+
+uint32_t specificity(std::string_view selector)
+{
+    auto parsed = css::parseSelector(selector);
+    return parsed ? parsed->specificity : 0xFFFFFFFF;
+}
+
+} // namespace
+
+int main()
+{
+    // --- Parsing ---
+    auto sheet = css::parseStylesheet(R"(
+        a{color:red} /* comment { } */
+        b , i { color : blue !important ; margin: 0 }
+        @media print { p { color: green } }
+        @media screen and (min-width: 600px) { q { color: green } }
+        @media (max-width: 600px) { s { color: green } }
+        @import url("x.css");
+        @font-face { font-family: x }
+        p::before { content: "{" }
+        bad:unknown-pseudo { color: red }
+        em { }
+    )");
+    expectEqual("rule count", sheet.rules.size(), 4u); // a, (b, i), q, p::before
+    if (sheet.rules.size() >= 2) {
+        expectEqual("selector list", sheet.rules[1].selectors.size(), 2u);
+        expect("important flag", sheet.rules[1].declarations[0].important);
+        expectEqual("value trimmed", sheet.rules[1].declarations[0].value, "blue");
+    }
+    auto declarations = css::parseDeclarations("color: red; background: url('a;b.png'); bad; : x; width:");
+    expectEqual("declarations", declarations.size(), 2u);
+    if (declarations.size() == 2)
+        expectEqual("semicolon in string", declarations[1].value, "url('a;b.png')");
+
+    // --- Selector parsing and specificity ---
+    expectEqual("id", specificity("#x"), 1u << 20);
+    expectEqual("two classes", specificity(".a.b"), 2u << 10);
+    expectEqual("descendant tags", specificity("div p"), 2u);
+    expectEqual(":not counts its argument", specificity("a:not(.b)"), (1u << 10) | 1);
+    expectEqual("attribute", specificity("input[type=text]"), (1u << 10) | 1);
+    expect("invalid: dangling combinator", !css::parseSelector("div >"));
+    expect("invalid: double combinator", !css::parseSelector("a > > b"));
+    expect("invalid: unknown pseudo", !css::parseSelector("a:nope"));
+    expect("valid: hover", css::parseSelector("a:hover").has_value());
+
+    // --- Matching ---
+    const char* page = R"(<div id=outer class="box main" data-x="en-US">
+        <p id=p class=intro>Hi <span id=span>there</span></p>
+        <ul id=list><li id=li1>1<li id=li2>2<li id=li3>3</ul></div>)";
+    expect("descendant", selectorMatches(page, "div p span", "span"));
+    expect("child", selectorMatches(page, "div > p", "p"));
+    expect("child fails for grandchild", !selectorMatches(page, "div > span", "span"));
+    expect("compound classes", selectorMatches(page, ".box.main", "outer"));
+    expect("id + class", selectorMatches(page, "#outer .intro", "p"));
+    expect("first-child", selectorMatches(page, "li:first-child", "li1"));
+    expect("first-child fails", !selectorMatches(page, "li:first-child", "li2"));
+    expect("last-child", selectorMatches(page, "li:last-child", "li3"));
+    expect("next sibling", selectorMatches(page, "li + li", "li2"));
+    expect("next sibling fails", !selectorMatches(page, "#li1 + li", "li3"));
+    expect("subsequent sibling", selectorMatches(page, "#li1 ~ li", "li3"));
+    expect("p ~ ul", selectorMatches(page, "p ~ ul", "list"));
+    expect("[class~=main]", selectorMatches(page, "[class~=main]", "outer"));
+    expect("[class^=bo]", selectorMatches(page, "[class^=bo]", "outer"));
+    expect("[data-x|=en]", selectorMatches(page, "[data-x|=en]", "outer"));
+    expect("[data-x*=\"-U\"]", selectorMatches(page, "[data-x*=\"-U\"]", "outer"));
+    expect(":not", selectorMatches(page, "p:not(div)", "p"));
+    expect(":not fails", !selectorMatches(page, "p:not(.intro)", "p"));
+    expect("universal", selectorMatches(page, "* > *", "span"));
+    expect("hover never matches", !selectorMatches(page, "p:hover", "p"));
+
+    // --- Cascade ---
+    std::string plain = "<p id=p class=intro>text <span id=s>inner</span></p>";
+    expectEqual("class beats tag", styleOf(plain, "p{color:red} .intro{color:green} p{color:blue}", "p", "color"), "green");
+    expectEqual("later wins at equal specificity", styleOf(plain, "p{color:red} p{color:blue}", "p", "color"), "blue");
+    expectEqual("important beats specificity", styleOf(plain, "p{color:red !important} #p{color:green}", "p", "color"), "red");
+    std::string inlined = "<p id=p class=intro style=\"color: purple\">x</p>";
+    expectEqual("inline beats id", styleOf(inlined, "#p{color:green}", "p", "color"), "purple");
+    expectEqual("important beats inline", styleOf(inlined, "p{color:green !important}", "p", "color"), "green");
+    expectEqual("author beats UA", styleOf(plain, "p{margin-top:5px}", "p", "margin-top"), "5px");
+    expectEqual("UA default", styleOf(plain, "", "p", "margin-top"), "1em");
+
+    // --- Inheritance ---
+    expectEqual("color inherits", styleOf(plain, "p{color:red}", "s", "color"), "red");
+    expectEqual("margin doesn't inherit", styleOf(plain, "p{margin-left:9px}", "s", "margin-left"), "<unset>");
+    expectEqual("inherit keyword", styleOf(plain, "p{margin-top:5px} span{margin-top:inherit}", "s", "margin-top"), "5px");
+    expectEqual("initial keyword", styleOf(plain, "p{color:red} span{color:initial}", "s", "color"), "<unset>");
+
+    // --- Font size ---
+    std::string nested = "<div id=d><p id=p>a<span id=s>b</span></p></div>";
+    expectEqual("default font size", styleOf(nested, "", "d", "font-size"), "16px");
+    expectEqual("em", styleOf(nested, "div{font-size:20px} p{font-size:2em}", "p", "font-size"), "40px");
+    expectEqual("percent", styleOf(nested, "div{font-size:20px} p{font-size:2em} span{font-size:50%}", "s", "font-size"), "20px");
+    expectEqual("em doesn't compound", styleOf(nested, "p{font-size:2em}", "s", "font-size"), "32px");
+    expectEqual("keyword", styleOf(nested, "p{font-size:x-large}", "p", "font-size"), "24px");
+    expectEqual("h1 is 2em", styleOf("<h1 id=h>x</h1>", "", "h", "font-size"), "32px");
+
+    // --- Shorthands ---
+    expectEqual("margin 2 values: top", styleOf(plain, "p{margin:1px 2px}", "p", "margin-top"), "1px");
+    expectEqual("margin 2 values: left", styleOf(plain, "p{margin:1px 2px}", "p", "margin-left"), "2px");
+    expectEqual("padding 4 values", styleOf(plain, "p{padding:1px 2px 3px 4px}", "p", "padding-left"), "4px");
+    expectEqual("longhand after shorthand", styleOf(plain, "p{margin:1px; margin-top:7px}", "p", "margin-top"), "7px");
+    expectEqual("border width", styleOf(plain, "p{border:2px solid red}", "p", "border-left-width"), "2px");
+    expectEqual("border color", styleOf(plain, "p{border:2px solid red}", "p", "border-top-color"), "red");
+    expectEqual("background color", styleOf(plain, "p{background:#fff url(x.png) no-repeat}", "p", "background-color"), "#fff");
+
+    // --- Variables, media, display ---
+    expectEqual("var()", styleOf(plain, ":root{--main: red} p{color: var(--main)}", "p", "color"), "red");
+    expectEqual("var() fallback", styleOf(plain, "p{color: var(--nope, blue)}", "p", "color"), "blue");
+    expectEqual("var() inherited", styleOf(plain, ":root{--main: red} span{color: var(--main)}", "s", "color"), "red");
+    expectEqual("var() overridden in subtree", styleOf(plain, ":root{--c: red} p{--c: blue} span{color: var(--c)}", "s", "color"), "blue");
+    expectEqual("var() chain", styleOf(plain, ":root{--a: var(--b); --b: green} p{color: var(--a)}", "p", "color"), "green");
+    expectEqual("font shorthand size", styleOf(plain, "p{font: italic bold 12px/1.5 Georgia, serif}", "p", "font-size"), "12px");
+    expectEqual("font shorthand family", styleOf(plain, "p{font: italic bold 12px/1.5 Georgia, serif}", "p", "font-family"), "Georgia, serif");
+    expectEqual("font shorthand line-height", styleOf(plain, "p{font: 12px / 2 serif}", "p", "line-height"), "2");
+    expectEqual("font shorthand weight", styleOf(plain, "p{font: 600 1em sans-serif}", "p", "font-weight"), "600");
+    expectEqual("var() in a list", styleOf(plain, ":root{--w:3px} p{margin:var(--w) 0}", "p", "margin-top"), "3px");
+    expectEqual("media too wide skipped", styleOf(plain, "@media (min-width: 2000px){p{color:red}}", "p", "color"), "black");
+    expectEqual("display none hides", styleOf(plain, "span{display:none}", "s", "color"), "<not rendered>");
+    expectEqual("head hidden", styleOf("<title id=t>x</title>", "", "t", "display"), "<not rendered>");
+    expectEqual("div is block", styleOf("<div id=d></div>", "", "d", "display"), "block");
+    expectEqual("link color", styleOf("<a id=a href=x>l</a>", "", "a", "color"), "#0000ee");
+    expectEqual("a without href", styleOf("<a id=a>l</a>", "", "a", "color"), "black");
+
+    return test::summary("css");
+}

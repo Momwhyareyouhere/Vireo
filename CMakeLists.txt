@@ -27,6 +27,8 @@ add_library(talon STATIC
     src/talon/net/Http.cpp
     src/talon/net/Loader.cpp
     src/talon/text/Encoding.cpp
+    src/talon/css/Stylesheet.cpp
+    src/talon/css/StyleResolver.cpp
 )
 target_include_directories(talon PUBLIC src)
 target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
@@ -43,7 +45,7 @@ target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-foreach(name html_parser url http encoding)
+foreach(name html_parser url http encoding css)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)

@@ -56,6 +56,7 @@ public:
         , m_tagName(std::move(tagName))
         , m_attributes(std::move(attributes))
     {
+        updateClassList();
     }
 
     const std::string& tagName() const { return m_tagName; }
@@ -65,9 +66,17 @@ public:
     bool hasAttribute(std::string_view name) const { return getAttribute(name) != nullptr; }
     void setAttribute(std::string_view name, std::string value);
 
+    // The words of the class attribute, split once up front because selector
+    // matching checks classes constantly.
+    const std::vector<std::string>& classList() const { return m_classList; }
+    bool hasClass(std::string_view name) const;
+
 private:
+    void updateClassList();
+
     std::string m_tagName;
     std::vector<Attribute> m_attributes;
+    std::vector<std::string> m_classList;
 };
 
 class Text final : public Node {

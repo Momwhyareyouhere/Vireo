@@ -9,6 +9,7 @@
 #include <iterator>
 #include <string>
 
+#include "talon/css/StyleResolver.h"
 #include "talon/dom/Node.h"
 #include "talon/html/Parser.h"
 #include "talon/net/Loader.h"
@@ -39,6 +40,7 @@ void printUsage(std::ostream& out)
            "Options:\n"
            "  --headers    print the response status and headers (to stderr)\n"
            "  --source     print the page source instead of the DOM tree\n"
+           "  --style      print the styled tree (computed CSS) instead of the DOM tree\n"
            "  --time       print load and parse times (to stderr)\n"
            "  --quiet      don't print the page\n"
            "  --version    print the version and exit\n"
@@ -60,12 +62,52 @@ std::optional<talon::net::URL> urlFromUserInput(const std::string& input)
     return talon::net::URL::parse("https://" + input);
 }
 
+std::string textContent(const talon::dom::Node& node)
+{
+    std::string text;
+    for (const auto& child : node.children()) {
+        if (child->isText())
+            text += static_cast<const talon::dom::Text&>(*child).data();
+    }
+    return text;
+}
+
+// Adds the page's <style> blocks and <link rel=stylesheet> files, in order.
+void collectStylesheets(const talon::dom::Node& node, const talon::net::URL& base, talon::css::StyleResolver& resolver)
+{
+    if (node.isElement()) {
+        const auto& element = static_cast<const talon::dom::Element&>(node);
+        if (element.tagName() == "style") {
+            resolver.addStylesheet(talon::css::parseStylesheet(textContent(element)));
+        } else if (element.tagName() == "link") {
+            const std::string* rel = element.getAttribute("rel");
+            const std::string* href = element.getAttribute("href");
+            const std::string* media = element.getAttribute("media");
+            bool isStylesheet = rel && rel->find("stylesheet") != std::string::npos && rel->find("alternate") == std::string::npos;
+            bool isPrint = media && media->find("print") != std::string::npos && media->find("screen") == std::string::npos;
+            if (isStylesheet && href && !isPrint) {
+                auto url = talon::net::URL::parse(*href, &base);
+                auto css = url ? talon::net::load(*url) : std::unexpected(std::string("invalid URL"));
+                if (css && css->status < 400) {
+                    std::string encoding = talon::text::normalizeEncodingLabel(css->charset());
+                    resolver.addStylesheet(talon::css::parseStylesheet(talon::text::decodeToUtf8(css->body, encoding.empty() ? "utf-8" : encoding)));
+                } else {
+                    std::cerr << "vireo: stylesheet " << *href << ": " << (css ? css->reason : css.error()) << "\n";
+                }
+            }
+        }
+    }
+    for (const auto& child : node.children())
+        collectStylesheets(*child, base, resolver);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
     bool showHeaders = false;
     bool showSource = false;
+    bool showStyle = false;
     bool showTime = false;
     bool quiet = false;
     std::string target;
@@ -84,6 +126,8 @@ int main(int argc, char** argv)
             showHeaders = true;
         } else if (arg == "--source") {
             showSource = true;
+        } else if (arg == "--style") {
+            showStyle = true;
         } else if (arg == "--time") {
             showTime = true;
         } else if (arg == "--quiet") {
@@ -152,12 +196,32 @@ int main(int argc, char** argv)
     auto document = talon::html::Parser(source).parse();
     double parseMs = millisecondsSince(parseStart);
 
-    if (!quiet)
-        talon::dom::dumpTree(*document, std::cout);
+    // 4. Style
+    double cssLoadMs = 0, styleMs = 0;
+    std::unique_ptr<talon::css::StyledNode> styled;
+    if (showStyle) {
+        auto cssStart = Clock::now();
+        talon::css::StyleResolver resolver;
+        collectStylesheets(*document, response.url, resolver);
+        cssLoadMs = millisecondsSince(cssStart);
+        auto styleStart = Clock::now();
+        styled = resolver.resolve(*document);
+        styleMs = millisecondsSince(styleStart);
+    }
+
+    if (!quiet) {
+        if (showStyle && styled)
+            talon::css::dumpStyledTree(*styled, std::cout);
+        else if (!showStyle)
+            talon::dom::dumpTree(*document, std::cout);
+    }
 
     if (showTime) {
         std::cerr << "loaded " << response.body.size() << " bytes (" << encoding << ") in " << loadMs << " ms, "
-                  << "parsed in " << parseMs << " ms\n";
+                  << "parsed in " << parseMs << " ms";
+        if (showStyle)
+            std::cerr << ", stylesheets in " << cssLoadMs << " ms, styled in " << styleMs << " ms";
+        std::cerr << "\n";
     }
     return 0;
 }
