@@ -1,5 +1,7 @@
 #include "talon/css/StyleResolver.h"
 
+#include "talon/css/Length.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -345,6 +347,42 @@ void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std
         setBorderSide(style, std::string_view(name).substr(7), value);
     } else if (name == "font") {
         setFont(style, value);
+    } else if (name == "animation") {
+        // Each comma-separated animation: pick out name, fill mode and count.
+        std::string names, fills, counts;
+        size_t start = 0;
+        int depth = 0;
+        std::string list = value + ",";
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (list[i] == '(') ++depth;
+            else if (list[i] == ')') --depth;
+            if (list[i] != ',' || depth != 0)
+                continue;
+            std::string animationName = "none", fill = "none", count = "1";
+            for (const std::string& part : splitValue(std::string_view(list).substr(start, i - start))) {
+                std::string l = lowercase(part);
+                bool isTime = !l.empty() && ((l[0] >= '0' && l[0] <= '9') || l[0] == '.') && (l.ends_with("s"));
+                bool isNumber = !l.empty() && l.find_first_not_of("0123456789.") == std::string::npos;
+                if (l == "forwards" || l == "backwards" || l == "both")
+                    fill = l;
+                else if (l == "infinite" || isNumber)
+                    count = l;
+                else if (isTime || l.find('(') != std::string::npos
+                         || l == "ease" || l == "linear" || l == "ease-in" || l == "ease-out" || l == "ease-in-out"
+                         || l == "step-start" || l == "step-end" || l == "normal" || l == "reverse" || l == "alternate"
+                         || l == "alternate-reverse" || l == "running" || l == "paused" || l == "none")
+                    continue;
+                else
+                    animationName = part;
+            }
+            names += (names.empty() ? "" : ",") + animationName;
+            fills += (fills.empty() ? "" : ",") + fill;
+            counts += (counts.empty() ? "" : ",") + count;
+            start = i + 1;
+        }
+        style["animation-name"] = names;
+        style["animation-fill-mode"] = fills;
+        style["animation-iteration-count"] = counts;
     } else if (name == "inset") {
         auto v = splitValue(value);
         if (!v.empty() && v.size() <= 4) {
@@ -475,10 +513,17 @@ double resolveFontSize(std::string_view value, double parentPx)
     if (v == "larger")
         return parentPx * 1.2;
 
+    if (v.starts_with("calc(") || v.starts_with("min(") || v.starts_with("max(") || v.starts_with("clamp(")) {
+        LengthContext context;
+        context.fontSize = static_cast<float>(parentPx); // em in font-size means the parent's size
+        context.percentBase = static_cast<float>(parentPx);
+        return resolveLength(v, context).value_or(parentPx);
+    }
+
     double number = 0;
     auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), number);
     if (error != std::errc())
-        return parentPx; // calc(), var() leftovers, garbage: keep the parent size
+        return parentPx; // var() leftovers, garbage: keep the parent size
     std::string_view unit(end, static_cast<size_t>(v.data() + v.size() - end));
     if (unit == "px" || (unit.empty() && number == 0))
         return number;
@@ -560,6 +605,8 @@ StyleResolver::StyleResolver()
 
 void StyleResolver::addStylesheet(Stylesheet sheet, Origin origin)
 {
+    for (auto& [name, declarations] : sheet.finalKeyframes)
+        m_finalKeyframes[name] = declarations; // later sheets win
     m_sheets.push_back(std::make_unique<Stylesheet>(std::move(sheet)));
     for (const Rule& rule : m_sheets.back()->rules)
         index(rule, origin);
@@ -668,6 +715,38 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
     }
     if (ownVariables)
         computed.variables = std::move(ownVariables);
+
+    // Animations that keep their end state (fill-mode forwards/both) and
+    // finish show their final keyframe; Vireo doesn't animate.
+    if (const std::string* names = computed.get("animation-name"); names && *names != "none" && !m_finalKeyframes.empty()) {
+        auto split = [](const std::string& list) {
+            std::vector<std::string> out;
+            size_t start = 0;
+            for (size_t comma = list.find(','); ; comma = list.find(',', start)) {
+                std::string item = list.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                item.erase(0, item.find_first_not_of(' '));
+                item.erase(item.find_last_not_of(' ') + 1);
+                out.push_back(item);
+                if (comma == std::string::npos)
+                    break;
+                start = comma + 1;
+            }
+            return out;
+        };
+        auto nameList = split(*names);
+        auto fillList = split(computed.get("animation-fill-mode") ? *computed.get("animation-fill-mode") : "none");
+        auto countList = split(computed.get("animation-iteration-count") ? *computed.get("animation-iteration-count") : "1");
+        for (size_t i = 0; i < nameList.size(); ++i) {
+            const std::string& fill = fillList[i % fillList.size()];
+            const std::string& count = countList[i % countList.size()];
+            if ((fill != "forwards" && fill != "both") || count == "infinite")
+                continue;
+            if (auto it = m_finalKeyframes.find(nameList[i]); it != m_finalKeyframes.end()) {
+                for (const Declaration& d : it->second)
+                    applyDeclaration(style, parent, d.property, d.value);
+            }
+        }
+    }
 
     for (auto& [name, value] : style) {
         if (value.find("var(") != std::string::npos)

@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace talon::css {
@@ -44,6 +45,9 @@ struct Rule {
 
 struct Stylesheet {
     std::vector<Rule> rules;
+    // @keyframes name -> declarations of its final keyframe ("to" / "100%").
+    // Vireo doesn't run animations; it shows their end state.
+    std::unordered_map<std::string, std::vector<Declaration>> finalKeyframes;
 };
 
 // `viewportWidth` decides which @media (min-width/max-width) blocks apply.

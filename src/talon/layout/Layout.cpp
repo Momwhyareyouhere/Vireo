@@ -1,5 +1,7 @@
 #include "talon/layout/Layout.h"
 
+#include "talon/css/Length.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -51,51 +53,13 @@ std::string lowercase(std::string_view s)
 // percentages without a definite base, and for anything we can't parse.
 std::optional<float> resolveLength(std::string_view raw, float fontSize, std::optional<float> percentBase, const Viewport& vp)
 {
-    std::string v = lowercase(raw);
-    while (!v.empty() && v.back() == ' ')
-        v.pop_back();
-    if (v.empty() || v == "auto" || v == "none" || v == "normal")
-        return std::nullopt;
-
-    double number = 0;
-    auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), number);
-    if (error != std::errc())
-        return std::nullopt; // calc(), min(), keywords...
-    std::string_view unit(end, static_cast<size_t>(v.data() + v.size() - end));
-    auto n = static_cast<float>(number);
-
-    if (unit == "px" || (unit.empty() && n == 0))
-        return n;
-    if (unit == "em")
-        return n * fontSize;
-    if (unit == "rem")
-        return n * 16;
-    if (unit == "%") {
-        if (!percentBase || !std::isfinite(*percentBase))
-            return std::nullopt;
-        return n * *percentBase / 100;
-    }
-    if (unit == "pt")
-        return n * 4 / 3;
-    if (unit == "pc")
-        return n * 16;
-    if (unit == "in")
-        return n * 96;
-    if (unit == "cm")
-        return n * 96 / 2.54f;
-    if (unit == "mm")
-        return n * 96 / 25.4f;
-    if (unit == "ex" || unit == "ch")
-        return n * fontSize / 2;
-    if (unit == "vw")
-        return n * vp.width / 100;
-    if (unit == "vh")
-        return n * vp.height / 100;
-    if (unit == "vmin")
-        return n * std::min(vp.width, vp.height) / 100;
-    if (unit == "vmax")
-        return n * std::max(vp.width, vp.height) / 100;
-    return std::nullopt;
+    css::LengthContext context;
+    context.fontSize = fontSize;
+    if (percentBase && std::isfinite(*percentBase))
+        context.percentBase = percentBase;
+    context.viewportWidth = vp.width;
+    context.viewportHeight = vp.height;
+    return css::resolveLength(raw, context);
 }
 
 float fontSizeOf(const ComputedStyle& style)

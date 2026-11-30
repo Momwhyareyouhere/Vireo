@@ -1,6 +1,7 @@
 #include <string>
 
 #include "Test.h"
+#include "talon/css/Length.h"
 #include "talon/css/StyleResolver.h"
 #include "talon/html/Parser.h"
 
@@ -168,6 +169,7 @@ int main()
     expectEqual("var() fallback", styleOf(plain, "p{color: var(--nope, blue)}", "p", "color"), "blue");
     expectEqual("var() inherited", styleOf(plain, ":root{--main: red} span{color: var(--main)}", "s", "color"), "red");
     expectEqual("var() overridden in subtree", styleOf(plain, ":root{--c: red} p{--c: blue} span{color: var(--c)}", "s", "color"), "blue");
+    expectEqual("var() names are case-sensitive", styleOf(plain, ":root{--mainColor: red; --maincolor: blue} p{color: var(--mainColor)}", "p", "color"), "red");
     expectEqual("var() chain", styleOf(plain, ":root{--a: var(--b); --b: green} p{color: var(--a)}", "p", "color"), "green");
     expectEqual("font shorthand size", styleOf(plain, "p{font: italic bold 12px/1.5 Georgia, serif}", "p", "font-size"), "12px");
     expectEqual("font shorthand family", styleOf(plain, "p{font: italic bold 12px/1.5 Georgia, serif}", "p", "font-family"), "Georgia, serif");
@@ -184,11 +186,61 @@ int main()
     expectEqual("media: dark scheme skipped", styleOf(plain, "@media (prefers-color-scheme: dark){p{color:red}}", "p", "color"), "black");
     expectEqual("media: touch-only skipped", styleOf(plain, "@media (hover: none) and (pointer: coarse){p{color:red}}", "p", "color"), "black");
     expectEqual("media: list, one matches", styleOf(plain, "@media print, (min-width: 100px){p{color:red}}", "p", "color"), "red");
+    const char* fade = "@keyframes fadeIn { from { opacity: 0 } 50% { opacity: .5 } to { opacity: 1; color: red } }";
+    expectEqual("animation forwards shows the end state",
+                styleOf(plain, std::string(fade) + " p { opacity: 0; animation: fadeIn 1s ease-out forwards }", "p", "opacity"), "1");
+    expectEqual("final keyframe sets other properties",
+                styleOf(plain, std::string(fade) + " p { animation: 1s both fadeIn }", "p", "color"), "red");
+    expectEqual("no fill mode: base style stays",
+                styleOf(plain, std::string(fade) + " p { opacity: 0.3; animation: fadeIn 1s }", "p", "opacity"), "0.3");
+    expectEqual("infinite animations aren't frozen",
+                styleOf(plain, std::string(fade) + " p { opacity: 0.3; animation: fadeIn 1s infinite forwards }", "p", "opacity"), "0.3");
+    expectEqual("longhand animation-name",
+                styleOf(plain, std::string(fade) + " p { opacity: 0; animation-name: fadeIn; animation-fill-mode: forwards }", "p", "opacity"), "1");
+    expectEqual("reduced motion applies", styleOf(plain, "@media (prefers-reduced-motion: reduce){p{color:red}}", "p", "color"), "red");
+    expectEqual("no-preference skipped", styleOf(plain, "@media (prefers-reduced-motion: no-preference){p{color:red}}", "p", "color"), "black");
     expectEqual("display none hides", styleOf(plain, "span{display:none}", "s", "color"), "<not rendered>");
     expectEqual("head hidden", styleOf("<title id=t>x</title>", "", "t", "display"), "<not rendered>");
     expectEqual("div is block", styleOf("<div id=d></div>", "", "d", "display"), "block");
     expectEqual("link color", styleOf("<a id=a href=x>l</a>", "", "a", "color"), "#0000ee");
     expectEqual("a without href", styleOf("<a id=a>l</a>", "", "a", "color"), "black");
+
+    // --- Lengths and math functions ---
+    css::LengthContext lc;
+    lc.fontSize = 20;
+    lc.percentBase = 200;
+    lc.viewportWidth = 1000;
+    lc.viewportHeight = 500;
+    auto length = [&](std::string_view v) {
+        auto r = css::resolveLength(v, lc);
+        return r ? std::to_string(static_cast<int>(*r * 100 + (*r >= 0 ? 0.5f : -0.5f)) / 100.0).substr(0, 6) : "<none>";
+    };
+    expectEqual("px", length("12px"), "12.000");
+    expectEqual("em", length("1.5em"), "30.000");
+    expectEqual("rem", length("2rem"), "32.000");
+    expectEqual("percent", length("25%"), "50.000");
+    expectEqual("vw", length("10vw"), "100.00");
+    expectEqual("zero", length("0"), "0.0000");
+    expectEqual("bare number isn't a length", length("12"), "<none>");
+    expectEqual("auto", length("auto"), "<none>");
+    expectEqual("calc add", length("calc(100% - 20px)"), "180.00");
+    expectEqual("calc precedence", length("calc(10px + 2 * 5px)"), "20.000");
+    expectEqual("calc parens", length("calc((10px + 2px) * 2)"), "24.000");
+    expectEqual("calc divide", length("calc(100% / 3)"), "66.670");
+    expectEqual("calc nested", length("calc(1em + calc(50% - 10px))"), "110.00");
+    expectEqual("min", length("min(100%, 150px)"), "150.00");
+    expectEqual("max", length("max(4px, .25rem)"), "4.0000");
+    expectEqual("clamp middle", length("clamp(1rem, 2vw, 40px)"), "20.000");
+    expectEqual("clamp low", length("clamp(30px, 1vw, 40px)"), "30.000");
+    expectEqual("clamp high", length("clamp(1px, 10vw, 40px)"), "40.000");
+    expectEqual("negative", length("calc(-1 * 8px)"), "-8.000");
+    expectEqual("uppercase units", length("CALC(10PX + 1EM)"), "30.000");
+    expectEqual("px * px rejected", length("calc(2px * 3px)"), "<none>");
+    expectEqual("divide by zero rejected", length("calc(10px / 0)"), "<none>");
+    expectEqual("unbalanced rejected", length("calc(10px + 2px"), "<none>");
+    css::LengthContext noBase;
+    expectEqual("percent without base", css::resolveLength("calc(50% + 1px)", noBase).has_value(), false);
+    expectEqual("font-size clamp", styleOf(plain, "p{font-size: clamp(10px, 1px + 1em, 30px)}", "p", "font-size"), "17px");
 
     return test::summary("css");
 }

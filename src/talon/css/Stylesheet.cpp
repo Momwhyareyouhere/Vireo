@@ -201,6 +201,10 @@ bool mediaFeatureApplies(std::string_view feature, int viewportWidth, int viewpo
     }
     if (name == "prefers-color-scheme")
         return value != "dark";
+    if (name == "prefers-reduced-motion")
+        return value != "no-preference"; // Vireo doesn't animate: honestly "reduce"
+    if (name == "prefers-contrast")
+        return value.empty() || value == "no-preference";
     if (name == "orientation")
         return value == (viewportWidth >= viewportHeight ? "landscape" : "portrait");
     if (name == "hover" || name == "any-hover")
@@ -427,6 +431,32 @@ void parseRules(std::string_view css, int viewportWidth, Stylesheet& sheet)
         if (prelude.starts_with('@')) {
             size_t i = 1;
             std::string name = lowercase(readIdent(prelude, i));
+            if (name == "keyframes" || name == "-webkit-keyframes") {
+                std::string_view animation = trim(prelude.substr(i));
+                if (animation.size() >= 2 && (animation.front() == '"' || animation.front() == '\''))
+                    animation = animation.substr(1, animation.size() - 2);
+                // Keyframe blocks: "from { ... } 50% { ... } to { ... }"
+                std::vector<Declaration> final;
+                size_t k = 0;
+                while (k < block.size()) {
+                    size_t frameOpen = findTopLevel(block, k, "{");
+                    if (frameOpen == std::string_view::npos)
+                        break;
+                    size_t frameClose = findTopLevel(block, frameOpen + 1, "}");
+                    if (frameClose == std::string_view::npos)
+                        frameClose = block.size();
+                    bool isFinal = false;
+                    for (std::string_view offset : splitTopLevel(block.substr(k, frameOpen - k), ','))
+                        isFinal = isFinal || lowercase(offset) == "to" || offset == "100%";
+                    if (isFinal) {
+                        for (auto& d : parseDeclarations(block.substr(frameOpen + 1, frameClose - frameOpen - 1)))
+                            final.push_back(std::move(d));
+                    }
+                    k = frameClose + 1;
+                }
+                sheet.finalKeyframes[std::string(animation)] = std::move(final);
+                continue;
+            }
             bool include = (name == "media" && mediaApplies(prelude.substr(i), viewportWidth))
                 || name == "supports" || name == "layer";
             if (include)
@@ -506,7 +536,10 @@ std::vector<Declaration> parseDeclarations(std::string_view block)
         size_t colon = item.find(':');
         if (colon == std::string_view::npos)
             continue;
-        std::string name = lowercase(trim(item.substr(0, colon)));
+        // Property names are case-insensitive, but custom properties
+        // (--myColor) are case-sensitive.
+        std::string_view rawName = trim(item.substr(0, colon));
+        std::string name = rawName.starts_with("--") ? std::string(rawName) : lowercase(rawName);
         if (name.empty() || !std::all_of(name.begin(), name.end(), isIdentChar))
             continue;
 

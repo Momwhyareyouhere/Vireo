@@ -199,9 +199,14 @@ public:
             return *it->second;
 
         std::unique_ptr<Font> font;
-        auto [path, index] = match(d);
-        FT_Face face = nullptr;
-        if (m_ready && !path.empty() && FT_New_Face(m_library, path.c_str(), index, &face) == 0)
+        FT_Face face = openScalable(match(d));
+        if (!face) {
+            // e.g. a bitmap-only font: retry with the default sans-serif
+            FontDescription fallback = d;
+            fallback.families = "sans-serif";
+            face = openScalable(match(fallback));
+        }
+        if (face)
             font = std::make_unique<FreeTypeFont>(face, d.size);
         else
             font = std::make_unique<FallbackFont>(d.size);
@@ -209,6 +214,20 @@ public:
     }
 
 private:
+    // Opens a font file, refusing fonts that can't be drawn at any size
+    // (bitmap-only fonts such as color emoji).
+    FT_Face openScalable(const std::pair<std::string, int>& file)
+    {
+        FT_Face face = nullptr;
+        if (!m_ready || file.first.empty() || FT_New_Face(m_library, file.first.c_str(), file.second, &face) != 0)
+            return nullptr;
+        if (!FT_IS_SCALABLE(face)) {
+            FT_Done_Face(face);
+            return nullptr;
+        }
+        return face;
+    }
+
     std::pair<std::string, int> match(const FontDescription& d)
     {
         std::string key = std::format("{}|{}|{}", d.families, d.weight, d.italic);
@@ -221,7 +240,12 @@ private:
         while (!families.empty()) {
             size_t comma = families.find(',');
             std::string family = mapFamily(trimFamily(families.substr(0, comma)));
-            if (!family.empty()) {
+            std::string lower = family;
+            for (char& c : lower)
+                c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            // Emoji fonts in a list are there for emoji glyphs, not for text.
+            bool emoji = lower.find("emoji") != std::string::npos;
+            if (!family.empty() && !emoji) {
                 FcPatternAddString(pattern, FC_FAMILY, reinterpret_cast<const FcChar8*>(family.c_str()));
                 any = true;
             }

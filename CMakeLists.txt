@@ -37,6 +37,7 @@ add_library(talon STATIC
     src/talon/text/Encoding.cpp
     src/talon/css/Stylesheet.cpp
     src/talon/css/StyleResolver.cpp
+    src/talon/css/Length.cpp
     src/talon/layout/Layout.cpp
     src/talon/layout/SystemFonts.cpp
     src/talon/gfx/Canvas.cpp

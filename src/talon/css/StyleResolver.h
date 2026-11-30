@@ -70,6 +70,7 @@ private:
     std::unordered_map<std::string, std::vector<Entry>> m_byTag;
     std::unordered_map<std::string, std::vector<Entry>> m_byAttribute;
     std::vector<Entry> m_universal;
+    std::unordered_map<std::string, std::vector<Declaration>> m_finalKeyframes;
 };
 
 bool matches(const Selector& selector, const dom::Element& element);
