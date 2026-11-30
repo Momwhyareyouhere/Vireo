@@ -102,7 +102,7 @@ float fontSizeOf(const ComputedStyle& style)
     return size;
 }
 
-FontDescription fontFor(const ComputedStyle& style)
+FontDescription describeFont(const ComputedStyle& style)
 {
     FontDescription d;
     d.families = prop(style, "font-family");
@@ -441,7 +441,7 @@ private:
     void addText(const InlineItem& item)
     {
         const ComputedStyle& style = *item.style;
-        const Font& font = m_ctx.fonts.font(fontFor(style));
+        const Font& font = m_ctx.fonts.font(describeFont(style));
         const std::string& ws = prop(style, "white-space");
         bool wrap = ws != "pre" && ws != "nowrap";
         std::string text = applyTextTransform(item.text, style);
@@ -525,7 +525,7 @@ private:
         Rect margin = box.marginBox();
 
         bool lineEmpty = m_current.fragments.empty();
-        float space = m_pendingSpace && !lineEmpty ? m_ctx.fonts.font(fontFor(*item.style)).measure(" ") : 0;
+        float space = m_pendingSpace && !lineEmpty ? m_ctx.fonts.font(describeFont(*item.style)).measure(" ") : 0;
         if (!lineEmpty && m_x + space + margin.width > m_width) {
             finishLine(nullptr, false);
             space = 0;
@@ -555,9 +555,9 @@ private:
             above = std::max(above, font.ascent() + halfLeading);
             below = std::max(below, font.descent() + halfLeading);
         };
-        addMetrics(*m_run.style, m_ctx.fonts.font(fontFor(*m_run.style)));
+        addMetrics(*m_run.style, m_ctx.fonts.font(describeFont(*m_run.style)));
         if (breakStyle && m_current.fragments.empty())
-            addMetrics(*breakStyle, m_ctx.fonts.font(fontFor(*breakStyle)));
+            addMetrics(*breakStyle, m_ctx.fonts.font(describeFont(*breakStyle)));
 
         for (const Fragment& f : m_current.fragments) {
             if (f.box)
@@ -744,6 +744,11 @@ std::string formatRect(const Rect& r)
 }
 
 } // namespace
+
+FontDescription fontFor(const css::ComputedStyle& style)
+{
+    return describeFont(style);
+}
 
 Rect LayoutBox::paddingBox() const
 {

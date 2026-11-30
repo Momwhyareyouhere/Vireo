@@ -345,6 +345,16 @@ void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std
         setBorderSide(style, std::string_view(name).substr(7), value);
     } else if (name == "font") {
         setFont(style, value);
+    } else if (name == "list-style") {
+        for (const std::string& part : splitValue(value)) {
+            std::string l = lowercase(part);
+            if (l == "inside" || l == "outside")
+                style["list-style-position"] = l;
+            else if (l.starts_with("url("))
+                style["list-style-image"] = part;
+            else
+                style["list-style-type"] = l; // includes "none"
+        }
     } else if (name == "background") {
         style[name] = value;
         // Pull out the color: "#fff", "red", "rgb(...) url(x.png) no-repeat".

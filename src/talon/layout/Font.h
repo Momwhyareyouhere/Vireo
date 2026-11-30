@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 
+#include "talon/gfx/Canvas.h"
+
 namespace talon::layout {
 
 struct FontDescription {
@@ -22,6 +24,9 @@ public:
     virtual float descent() const = 0;                      // below the baseline, px (positive)
     virtual float lineSpacing() const = 0;                  // "line-height: normal", px
     virtual float size() const = 0;
+
+    // Draws `utf8` with its baseline starting at (x, baseline).
+    virtual void draw(gfx::Canvas&, std::string_view /*utf8*/, float /*x*/, float /*baseline*/, gfx::Color) const {}
 };
 
 // Finds and caches fonts. Layout only talks to this interface, so tests can

@@ -1,6 +1,8 @@
 #include <cstdint>
 #include <format>
+#include <cmath>
 #include <unordered_map>
+#include <vector>
 #include <utility>
 
 #include <fontconfig/fontconfig.h>
@@ -78,13 +80,57 @@ public:
     float lineSpacing() const override { return m_lineSpacing; }
     float size() const override { return m_size; }
 
+    void draw(gfx::Canvas& canvas, std::string_view text, float x, float baseline, gfx::Color color) const override
+    {
+        float pen = x;
+        int y = static_cast<int>(std::lround(baseline));
+        for (size_t i = 0; i < text.size();) {
+            const Glyph& g = glyph(nextCodePoint(text, i));
+            if (!g.bitmap.empty())
+                canvas.drawMask(static_cast<int>(std::lround(pen)) + g.left, y - g.top, g.bitmap.data(), g.width, g.rows, g.width, color);
+            pen += g.advance;
+        }
+    }
+
 private:
+    struct Glyph {
+        float advance = 0;
+        int left = 0, top = 0, width = 0, rows = 0;
+        std::vector<uint8_t> bitmap; // 8-bit coverage, `width` bytes per row
+    };
+
+    const Glyph& glyph(uint32_t cp) const
+    {
+        if (auto it = m_glyphs.find(cp); it != m_glyphs.end())
+            return it->second;
+        Glyph g;
+        FT_UInt index = FT_Get_Char_Index(m_face, cp);
+        if (FT_Load_Glyph(m_face, index, FT_LOAD_DEFAULT) == 0) {
+            FT_GlyphSlot slot = m_face->glyph;
+            g.advance = static_cast<float>(slot->advance.x) / 64;
+            if (FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL) == 0 && slot->bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                const FT_Bitmap& bitmap = slot->bitmap;
+                g.left = slot->bitmap_left;
+                g.top = slot->bitmap_top;
+                g.width = static_cast<int>(bitmap.width);
+                g.rows = static_cast<int>(bitmap.rows);
+                g.bitmap.resize(static_cast<size_t>(g.width) * g.rows);
+                for (int row = 0; row < g.rows; ++row) {
+                    const unsigned char* src = bitmap.buffer + static_cast<ptrdiff_t>(row) * bitmap.pitch;
+                    std::copy(src, src + g.width, g.bitmap.begin() + static_cast<ptrdiff_t>(row) * g.width);
+                }
+            }
+        }
+        return m_glyphs.emplace(cp, std::move(g)).first->second;
+    }
+
     FT_Face m_face;
     float m_size;
     float m_ascent = 0;
     float m_descent = 0;
     float m_lineSpacing = 0;
     mutable std::unordered_map<uint32_t, float> m_advances;
+    mutable std::unordered_map<uint32_t, Glyph> m_glyphs;
 };
 
 // Used when no font file can be loaded at all: rough but never crashes.

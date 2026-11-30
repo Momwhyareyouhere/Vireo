@@ -19,6 +19,7 @@ find_package(OpenSSL REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(Freetype REQUIRED)
 find_package(Fontconfig REQUIRED)
+find_package(SDL3 REQUIRED CONFIG)
 
 add_library(talon STATIC
     src/talon/dom/Node.cpp
@@ -33,6 +34,10 @@ add_library(talon STATIC
     src/talon/css/StyleResolver.cpp
     src/talon/layout/Layout.cpp
     src/talon/layout/SystemFonts.cpp
+    src/talon/gfx/Canvas.cpp
+    src/talon/paint/Color.cpp
+    src/talon/paint/DisplayList.cpp
+    src/talon/Page.cpp
 )
 target_include_directories(talon PUBLIC src)
 target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Freetype::Freetype Fontconfig::Fontconfig)
@@ -41,15 +46,15 @@ target_compile_options(talon PRIVATE ${VIREO_WARNINGS})
 # ---------------------------------------------------------------------------
 # Vireo: the browser application
 # ---------------------------------------------------------------------------
-add_executable(vireo src/vireo/main.cpp)
-target_link_libraries(vireo PRIVATE talon)
+add_executable(vireo src/vireo/main.cpp src/vireo/BrowserWindow.cpp)
+target_link_libraries(vireo PRIVATE talon SDL3::SDL3)
 target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-foreach(name html_parser url http encoding css layout)
+foreach(name html_parser url http encoding css layout paint)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)

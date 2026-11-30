@@ -78,6 +78,9 @@ struct Viewport {
     float height = 720;
 };
 
+// The font a computed style asks for.
+FontDescription fontFor(const css::ComputedStyle& style);
+
 // Builds the box tree for a styled document and lays it out.
 std::unique_ptr<LayoutBox> layoutDocument(const css::StyledNode& root, const Viewport& viewport, FontProvider& fonts);
 

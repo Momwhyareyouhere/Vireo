@@ -13,20 +13,27 @@ src/talon/     the engine (no UI, no platform code)
   text/        character encodings (UTF-8, windows-1252)
   css/         CSS parser, selector matching, cascade, default stylesheet
   layout/      box tree, block & inline layout, line breaking, fonts (FreeType + fontconfig)
+  gfx/         software canvas: rects, anti-aliased shapes and glyphs, PNG output
+  paint/       CSS colors, display list, rasterizer
+  Page.*       the pipeline: load → parse → style → layout → display list, hit testing
+src/vireo/     the browser window (SDL3): toolbar, address bar, scrolling, links, history
 src/vireo/     the browser application
 tests/         engine tests and sample pages
 ```
 
 ## Build
 
-Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType and fontconfig
-(`pacman -S cmake openssl zlib freetype2 fontconfig`).
+Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType, fontconfig and SDL3
+(`pacman -S cmake openssl zlib freetype2 fontconfig sdl3`).
 
 ```sh
 cmake -B build -G Ninja
 cmake --build build
 ctest --test-dir build                        # run tests
-./build/vireo example.com                     # load a page, print its DOM tree
+./build/vireo                                 # open the browser
+./build/vireo example.com                     # open a page in the browser
+./build/vireo --screenshot=out.png example.com  # render to a PNG, no window
+./build/vireo --dom example.com               # print the DOM tree
 ./build/vireo --headers --time https://en.wikipedia.org/wiki/Kestrel
 ./build/vireo --source example.com            # print the page source
 ./build/vireo --style example.com             # print the styled tree (computed CSS)
@@ -44,8 +51,10 @@ ctest --test-dir build                        # run tests
 4. **Layout** ✅ block boxes (widths, auto margins, padding, borders, box-sizing,
    min/max sizes, sibling margin collapsing), inline layout (line breaking, <br>,
    white-space, text-align, line-height), inline-block shrink-to-fit, replaced elements
-5. **Paint + window**: draw to a window (SDL3), scrolling, clicking links
-6. **Browser UI**: address bar, tabs, history, keyboard-first controls, config file
+5. **Paint + window** ✅ backgrounds, borders, text, underlines, list markers, opacity;
+   SDL3 window with address bar (URLs, files or web search), back/forward/reload,
+   scrolling, link clicks, #anchors, hover status, keyboard shortcuts
+6. **Browser UI**: tabs, non-blocking loading, config file, find in page
 7. **Speed & polish**: images, forms, caching, profiling
 8. **JavaScript**: much later
 
@@ -56,6 +65,8 @@ Brotli, or data: URLs yet. Encodings beyond UTF-8 and windows-1252.
 
 CSS: :nth-child/:is/:where/:has, @import, calc(), units other than for font-size
 (resolved at layout), Bloom-filtered descendant matching, parallel stylesheet loading.
+
+Paint: images, background images, CSS masks, rounded corners, shadows, z-index.
 
 Layout: floats, absolute/fixed positioning, flexbox, grid, real tables, parent/child
 margin collapsing, list markers, text shaping (HarfBuzz), font fallback for missing glyphs.

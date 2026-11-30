@@ -1,0 +1,203 @@
+#include <cstdio>
+#include <fstream>
+#include <string>
+
+#include "Test.h"
+#include "talon/Page.h"
+#include "talon/gfx/Canvas.h"
+#include "talon/paint/Color.h"
+
+using namespace talon;
+using test::expect;
+using test::expectEqual;
+
+namespace {
+
+std::string colorString(std::optional<gfx::Color> c)
+{
+    if (!c)
+        return "<invalid>";
+    char buffer[32];
+    std::snprintf(buffer, sizeof buffer, "%d,%d,%d,%d", c->r, c->g, c->b, c->a);
+    return buffer;
+}
+
+std::string color(std::string_view css) { return colorString(paint::parseColor(css, { 1, 2, 3, 255 })); }
+
+// A fake font: every character is a solid block, half the font size wide.
+class BlockFont final : public layout::Font {
+public:
+    explicit BlockFont(float size) : m_size(size) {}
+    float measure(std::string_view text) const override { return static_cast<float>(text.size()) * m_size / 2; }
+    float ascent() const override { return m_size * 0.8f; }
+    float descent() const override { return m_size * 0.2f; }
+    float lineSpacing() const override { return m_size * 1.25f; }
+    float size() const override { return m_size; }
+    void draw(gfx::Canvas& canvas, std::string_view text, float x, float baseline, gfx::Color c) const override
+    {
+        canvas.fillRect(x, baseline - ascent(), measure(text), ascent(), c);
+    }
+
+private:
+    float m_size;
+};
+
+class BlockFonts final : public layout::FontProvider {
+public:
+    const layout::Font& font(const layout::FontDescription& d) override
+    {
+        auto& slot = m_fonts[d.size];
+        if (!slot)
+            slot = std::make_unique<BlockFont>(d.size);
+        return *slot;
+    }
+
+private:
+    std::map<float, std::unique_ptr<BlockFont>> m_fonts;
+};
+
+std::unique_ptr<Page> pageFrom(const std::string& html, layout::FontProvider& fonts, const std::string& url = "https://test.example/dir/page.html")
+{
+    net::Response response;
+    response.url = *net::URL::parse(url);
+    response.status = 200;
+    response.headers.add("Content-Type", "text/html");
+    response.body = html;
+    return Page::fromResponse(std::move(response), fonts, { 200, 100 }, false);
+}
+
+gfx::Canvas render(const Page& page)
+{
+    gfx::Canvas canvas(200, 100);
+    canvas.clear(page.displayList().background);
+    paint::rasterize(page.displayList(), canvas, 0, 0);
+    return canvas;
+}
+
+} // namespace
+
+int main()
+{
+    // --- Colors ---
+    expectEqual("named", color("red"), "255,0,0,255");
+    expectEqual("named, any case", color("CornflowerBlue"), "100,149,237,255");
+    expectEqual("#rgb", color("#f80"), "255,136,0,255");
+    expectEqual("#rgba", color("#f808"), "255,136,0,136");
+    expectEqual("#rrggbb", color("#336699"), "51,102,153,255");
+    expectEqual("#rrggbbaa", color("#33669980"), "51,102,153,128");
+    expectEqual("rgb()", color("rgb(10, 20, 30)"), "10,20,30,255");
+    expectEqual("rgba()", color("rgba(10,20,30,0.5)"), "10,20,30,128");
+    expectEqual("rgb() space syntax", color("rgb(10 20 30 / 50%)"), "10,20,30,128");
+    expectEqual("rgb() percentages", color("rgb(100%, 0%, 50%)"), "255,0,128,255");
+    expectEqual("hsl()", color("hsl(120, 100%, 50%)"), "0,255,0,255");
+    expectEqual("hsl() gray", color("hsl(0, 0%, 50%)"), "128,128,128,255");
+    expectEqual("transparent", color("transparent"), "0,0,0,0");
+    expectEqual("currentcolor", color("currentColor"), "1,2,3,255");
+    expectEqual("light-dark()", color("light-dark(#eee, #222)"), "238,238,238,255");
+    expectEqual("bad hex", color("#12"), "<invalid>");
+    expectEqual("unknown name", color("notacolor"), "<invalid>");
+
+    // --- Canvas ---
+    {
+        gfx::Canvas canvas(10, 10);
+        canvas.clear({ 255, 255, 255, 255 });
+        canvas.fillRect(2, 2, 3, 3, { 255, 0, 0, 255 });
+        expectEqual("filled pixel", colorString(canvas.pixel(3, 3)), "255,0,0,255");
+        expectEqual("outside fill", colorString(canvas.pixel(6, 6)), "255,255,255,255");
+        canvas.fillRect(0, 0, 10, 10, { 0, 0, 0, 128 });
+        expectEqual("alpha blend", colorString(canvas.pixel(8, 8)), "127,127,127,255");
+        canvas.setClip(0, 0, 5, 5);
+        canvas.fillRect(0, 0, 10, 10, { 0, 0, 255, 255 });
+        expectEqual("inside clip", colorString(canvas.pixel(4, 4)), "0,0,255,255");
+        expectEqual("clipped out", colorString(canvas.pixel(5, 5)), "127,127,127,255");
+        canvas.resetClip();
+        canvas.fillCircle(5, 5, 3, { 0, 255, 0, 255 });
+        expectEqual("circle center", colorString(canvas.pixel(5, 5)), "0,255,0,255");
+
+        std::string path = "paint_test_output.png";
+        expect("writes png", canvas.writePng(path));
+        std::ifstream png(path, std::ios::binary);
+        std::string header(8, '\0');
+        png.read(header.data(), 8);
+        expectEqual("png signature", header, std::string("\x89PNG\r\n\x1a\n", 8));
+        std::remove(path.c_str());
+    }
+
+    // --- Display list and rendering ---
+    BlockFonts fonts;
+    {
+        auto page = pageFrom("<body style='margin:0;background:#00f'><div style='margin:10px;width:50px;height:20px;background:red;border:2px solid lime'></div>", fonts);
+        const auto& list = page->displayList();
+        expectEqual("body background covers canvas", colorString(list.background), "0,0,255,255");
+        gfx::Canvas canvas = render(*page);
+        expectEqual("canvas background", colorString(canvas.pixel(150, 80)), "0,0,255,255");
+        expectEqual("box background", colorString(canvas.pixel(30, 20)), "255,0,0,255");
+        expectEqual("box border", colorString(canvas.pixel(10, 20)), "0,255,0,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><p style='margin:0;color:#123456'>Hi</p>", fonts);
+        gfx::Canvas canvas = render(*page);
+        // 16px font: "Hi" is 16px wide; the block font fills ascent (12.8px) above the baseline (14.8).
+        expectEqual("text drawn in its color", colorString(canvas.pixel(4, 8)), "18,52,86,255");
+        expectEqual("no text past its width", colorString(canvas.pixel(20, 8)), "255,255,255,255");
+    }
+    {
+        auto page = pageFrom("<body style='margin:0'><a href=x style='color:#000'>link</a>", fonts);
+        bool underlined = false;
+        for (const auto& item : page->displayList().items)
+            underlined = underlined || (item.kind == paint::DisplayItem::Kind::Rect && item.height <= 2 && item.width == 32);
+        expect("links are underlined", underlined);
+    }
+    {
+        auto page = pageFrom("<ul><li>a<li>b</ul><ol start=3><li>x<li>y</ol>", fonts);
+        int discs = 0;
+        std::string numbers;
+        for (const auto& item : page->displayList().items) {
+            if (item.kind == paint::DisplayItem::Kind::Disc)
+                ++discs;
+            if (item.kind == paint::DisplayItem::Kind::Text && item.text.ends_with("."))
+                numbers += item.text;
+        }
+        expectEqual("bullets", discs, 2);
+        expectEqual("ol numbers with start", numbers, "3.4.");
+    }
+    {
+        auto page = pageFrom("<p style='visibility:hidden'>secret</p>", fonts);
+        bool anyText = false;
+        for (const auto& item : page->displayList().items)
+            anyText = anyText || item.kind == paint::DisplayItem::Kind::Text;
+        expect("visibility hidden paints nothing", !anyText);
+    }
+
+    {
+        auto page = pageFrom("<div style='opacity:0;background:red'>gone</div><ul style='list-style:none'><li>x</ul>", fonts);
+        expectEqual("opacity 0 and list-style none paint nothing", page->displayList().items.size(), 1u); // just "x"
+        auto half = pageFrom("<div style='opacity:0.5;background:#f00;height:10px'></div>", fonts);
+        bool faded = false;
+        for (const auto& item : half->displayList().items)
+            faded = faded || (item.kind == paint::DisplayItem::Kind::Rect && item.color.a == 128);
+        expect("opacity 0.5 halves alpha", faded);
+    }
+
+    // --- Page: links and anchors ---
+    {
+        auto page = pageFrom("<body style='margin:0'><p style='margin:0'>go <a href='/next?x=1'>here</a></p>"
+                             "<div style='height:500px'></div><h2 id=sec style='margin:0'>Section</h2>"
+                             "<p>see <span id=inline>this</span></p>", fonts);
+        auto link = page->linkAt(30, 5); // "go " is 24px wide; "here" starts at 24
+        expectEqual("link under point", link ? link->serialize() : "<none>", "https://test.example/next?x=1");
+        expect("no link over plain text", !page->linkAt(5, 5));
+        expect("no link far away", !page->linkAt(150, 300));
+        auto anchor = page->anchorPosition("sec");
+        expectEqual("anchor position", anchor ? *anchor : -1.f, 520.f);
+        expect("inline anchor found", page->anchorPosition("inline").has_value());
+        expect("missing anchor", !page->anchorPosition("nope"));
+        expectEqual("title-less page", page->title(), "");
+    }
+    {
+        auto page = pageFrom("<title>  My\n  Page </title>", fonts);
+        expectEqual("title collapses whitespace", page->title(), "My Page");
+    }
+
+    return test::summary("paint");
+}
