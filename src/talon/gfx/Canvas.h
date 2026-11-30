@@ -21,6 +21,9 @@ public:
     Canvas(int width, int height) { resize(width, height); }
 
     void resize(int width, int height);
+
+    // Keep per-pixel alpha (for rendering transparent images such as SVGs).
+    void enableAlpha() { m_alpha = true; }
     int width() const { return m_width; }
     int height() const { return m_height; }
     const uint32_t* pixels() const { return m_pixels.data(); }
@@ -53,6 +56,7 @@ private:
     int m_width = 0;
     int m_height = 0;
     std::vector<uint32_t> m_pixels;
+    bool m_alpha = false;
     int m_clipX0 = 0, m_clipY0 = 0, m_clipX1 = 0, m_clipY1 = 0;
 };
 

@@ -49,6 +49,7 @@ private:
     bool hasInScope(std::string_view name, Scope scope = Scope::Default) const;
     void popUntil(std::string_view name);
     void closeParagraphIfInButtonScope();
+    bool inForeignContent() const; // inside <svg> or <math>
 
     Tokenizer m_tokenizer;
     std::unique_ptr<dom::Document> m_document;

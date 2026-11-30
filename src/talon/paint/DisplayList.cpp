@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "talon/paint/Color.h"
+#include "talon/svg/Svg.h"
 
 namespace talon::paint {
 
@@ -107,6 +108,14 @@ std::optional<float> backgroundLength(std::string_view v, float base, float font
         return n * 16;
     return std::nullopt;
 }
+
+// An inline <svg> element, drawn at whatever size it's displayed.
+struct InlineSvg final : gfx::VectorSource {
+    const css::StyledNode* node;
+    gfx::Color color;
+    InlineSvg(const css::StyledNode* n, gfx::Color c) : node(n), color(c) {}
+    gfx::Image render(int width, int height) const override { return svg::render(*node, width, height, color); }
+};
 
 // The first line box inside `box`, searching depth-first.
 const layout::LineBox* firstLine(const LayoutBox& box)
@@ -297,6 +306,15 @@ private:
             addRect(border.x, border.y, box.border.left, border.height, sideColor("left"));
             addRect(border.right() - box.border.right, border.y, box.border.right, border.height, sideColor("right"));
 
+            bool isSvg = box.replaced && box.element() && box.element()->tagName() == "svg";
+            if (isSvg && box.styled && box.content.width >= 1 && box.content.height >= 1) {
+                auto image = std::make_shared<gfx::Image>();
+                image->width = static_cast<int>(std::lround(box.content.width));
+                image->height = static_cast<int>(std::lround(box.content.height));
+                image->vector = std::make_shared<InlineSvg>(box.styled, color);
+                Rect c = box.content;
+                addImage(std::move(image), c.x, c.y, c.width, c.height, false, false, c);
+            }
             bool isImg = box.replaced && box.element() && box.element()->tagName() == "img";
             auto image = isImg && m_images ? m_images->image(*box.element()) : nullptr;
             if (image && box.content.width > 0 && box.content.height > 0) {
@@ -576,7 +594,7 @@ void drawImageItem(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, 
     int tw = std::max(1, static_cast<int>(std::lround(item.tileWidth)));
     int th = std::max(1, static_cast<int>(std::lround(item.tileHeight)));
     if (!item.scaled || item.scaled->width != tw || item.scaled->height != th)
-        item.scaled = std::make_shared<gfx::Image>(gfx::scaleImage(*item.image, tw, th));
+        item.scaled = std::make_shared<gfx::Image>(item.image->vector ? item.image->vector->render(tw, th) : gfx::scaleImage(*item.image, tw, th));
 
     int savedX0 = canvas.clipLeft(), savedY0 = canvas.clipTop(), savedX1 = canvas.clipRight(), savedY1 = canvas.clipBottom();
     int x0 = std::max(savedX0, static_cast<int>(std::floor(item.clipX + offsetX)));

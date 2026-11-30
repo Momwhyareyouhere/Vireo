@@ -1,6 +1,7 @@
 #include "talon/layout/Layout.h"
 
 #include "talon/css/Length.h"
+#include "talon/svg/Svg.h"
 
 #include <algorithm>
 #include <charconv>
@@ -404,6 +405,8 @@ Intrinsic intrinsicSize(const LayoutBox& box, float containingWidth, const Conte
     }
 
     auto attribute = [&](std::string_view name) -> std::optional<float> {
+        if (const std::string* raw = element->getAttribute(name); raw && raw->ends_with('%'))
+            return std::nullopt; // percentages aren't pixel sizes
         float v = numericAttribute(element, name);
         return v >= 0 ? std::optional<float>(v) : std::nullopt;
     };
@@ -413,6 +416,11 @@ Intrinsic intrinsicSize(const LayoutBox& box, float containingWidth, const Conte
             naturalWidth = static_cast<float>(image->width);
             naturalHeight = static_cast<float>(image->height);
         }
+    }
+    if (tag == "svg") {
+        auto [w, h] = svg::naturalSize(*element);
+        naturalWidth = w;
+        naturalHeight = h;
     }
     auto attrWidth = attribute("width"), attrHeight = attribute("height");
 

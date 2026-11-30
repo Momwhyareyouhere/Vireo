@@ -42,6 +42,8 @@ add_library(talon STATIC
     src/talon/layout/SystemFonts.cpp
     src/talon/gfx/Canvas.cpp
     src/talon/gfx/Image.cpp
+    src/talon/gfx/Path.cpp
+    src/talon/svg/Svg.cpp
     src/talon/paint/Color.cpp
     src/talon/paint/DisplayList.cpp
     src/talon/Page.cpp
@@ -62,7 +64,7 @@ target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-foreach(name html_parser url http encoding css layout paint image loading)
+foreach(name html_parser url http encoding css layout paint image loading svg)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)

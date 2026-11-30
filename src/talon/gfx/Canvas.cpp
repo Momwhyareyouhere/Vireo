@@ -52,7 +52,10 @@ void Canvas::setClip(int x, int y, int width, int height)
 
 void Canvas::clear(Color color)
 {
-    std::fill(m_pixels.begin(), m_pixels.end(), pack(color));
+    uint32_t value = pack(color);
+    if (m_alpha)
+        value = (uint32_t(color.a) << 24) | (value & 0xFFFFFF);
+    std::fill(m_pixels.begin(), m_pixels.end(), value);
 }
 
 void Canvas::blend(int x, int y, Color c, unsigned coverage)
@@ -66,6 +69,18 @@ void Canvas::blend(int x, int y, Color c, unsigned coverage)
         return;
     }
     unsigned inv = 255 - a;
+    if (m_alpha) {
+        // "Source over" with a transparent destination.
+        unsigned da = p >> 24;
+        unsigned outA = a + da * inv / 255;
+        if (outA == 0) {
+            p = 0;
+            return;
+        }
+        auto mix = [&](unsigned src, unsigned dst) { return (src * a * 255 + dst * da * inv) / (outA * 255); };
+        p = (outA << 24) | (mix(c.r, (p >> 16) & 0xFF) << 16) | (mix(c.g, (p >> 8) & 0xFF) << 8) | mix(c.b, p & 0xFF);
+        return;
+    }
     unsigned r = (c.r * a + ((p >> 16) & 0xFF) * inv) / 255;
     unsigned g = (c.g * a + ((p >> 8) & 0xFF) * inv) / 255;
     unsigned b = (c.b * a + (p & 0xFF) * inv) / 255;

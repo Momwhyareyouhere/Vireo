@@ -13,7 +13,9 @@ src/talon/     the engine (no UI, no platform code)
   text/        character encodings (UTF-8, windows-1252)
   css/         CSS parser, selector matching, cascade, default stylesheet
   layout/      box tree, block & inline layout, line breaking, fonts (FreeType + fontconfig)
-  gfx/         software canvas, image decoding (PNG/JPEG/GIF/WebP) and scaling, PNG output
+  gfx/         software canvas, image decoding (PNG/JPEG/GIF/WebP) and scaling, PNG output,
+               vector paths: anti-aliased fill (non-zero/even-odd) and strokes
+  svg/         SVG renderer for inline <svg> and SVG image files
   paint/       CSS colors, display list, rasterizer
   Page.*       the pipeline: load → parse → style → layout → display list, hit testing
 src/vireo/     the browser window (SDL3): toolbar, address bar, scrolling, links, history
@@ -76,9 +78,13 @@ ctest --test-dir build                        # run tests
     border-spacing, border-collapse spacing, captions, row groups, vertical-align),
     HTML presentational attributes (width, bgcolor, cellpadding, cellspacing, align,
     valign, border, font), quirks mode for pages without a doctype, <center>
-12. **Browser UI**: tabs, config file, find in page
-13. **Speed & polish**: forms, caching, connection reuse, profiling
-14. **JavaScript**: much later
+12. **SVG** ✅ own renderer: paths (all commands incl. arcs), rect/circle/ellipse/line/
+    polyline/polygon, g, use/symbol, viewBox + preserveAspectRatio, transforms, fill/
+    stroke/opacity, fill-rule, currentColor, CSS styling; inline and as image files,
+    re-rendered sharply at their displayed size
+13. **Browser UI**: tabs, config file, find in page
+14. **Speed & polish**: forms, caching, connection reuse, profiling
+15. **JavaScript**: much later
 
 ### Known gaps
 
@@ -88,7 +94,9 @@ Brotli, or data: URLs yet. Encodings beyond UTF-8 and windows-1252.
 CSS: :nth-child/:is/:where/:has, @import, calc(), units other than for font-size
 (resolved at layout), Bloom-filtered descendant matching, parallel stylesheet loading.
 
-Paint: SVG images, animated GIFs, gradients, partial opacity on images, CSS masks, rounded corners, shadows, z-index.
+SVG: text, real gradients and patterns, clip paths, masks, filters, dashes, miter joins.
+
+Paint: animated GIFs, gradients, partial opacity on images, CSS masks, rounded corners, shadows, z-index.
 
 Layout: sticky positioning (acts as relative), stacking contexts beyond z-index
 order, subgrid, grid-auto-flow: column/dense, table-layout: fixed, collapsed table

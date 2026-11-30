@@ -359,7 +359,11 @@ void Parser::handleStartTagInBody(Token& token)
     }
 
     bool skipNewline = isOneOf(name, { "pre", "listing", "textarea" });
-    insertElement(token);
+    // In SVG and MathML, "<path/>" really is self-closing.
+    bool selfClosing = token.selfClosing && (inForeignContent() || name == "svg" || name == "math");
+    Element* inserted = insertElement(token);
+    if (selfClosing && !m_stack.empty() && m_stack.back() == inserted)
+        m_stack.pop_back();
     m_skipNextNewline = skipNewline;
 }
 
@@ -505,6 +509,11 @@ void Parser::popUntil(std::string_view name)
         if (found)
             return;
     }
+}
+
+bool Parser::inForeignContent() const
+{
+    return std::any_of(m_stack.begin(), m_stack.end(), [](const Element* e) { return e->tagName() == "svg" || e->tagName() == "math"; });
 }
 
 void Parser::closeParagraphIfInButtonScope()

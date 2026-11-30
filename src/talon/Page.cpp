@@ -8,6 +8,7 @@
 #include <iostream>
 
 #include "talon/html/Parser.h"
+#include "talon/svg/Svg.h"
 #include "talon/text/Encoding.h"
 
 namespace talon {
@@ -427,8 +428,11 @@ Page::ImageMap Page::fetchImages(const std::vector<std::string>& urls, const net
     parallelFor(responses.size(), [&](size_t i) {
         if (options.stop.stop_requested() || !responses[i] || responses[i]->status >= 400)
             return;
-        if (auto image = gfx::decodeImage(responses[i]->body))
+        const std::string& body = responses[i]->body;
+        if (auto image = gfx::decodeImage(body))
             decoded[i] = std::make_shared<const gfx::Image>(std::move(*image));
+        else if (svg::looksLikeSvg(body))
+            decoded[i] = svg::decodeSvgImage(body);
     });
 
     ImageMap images;
