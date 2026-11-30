@@ -115,7 +115,7 @@ int main(int argc, char** argv)
         response.status = 200;
         response.headers.add("Content-Type", "text/html");
         response.body.assign(std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>());
-        page = talon::Page::fromResponse(std::move(response), *fonts, viewport, false);
+        page = talon::Page::fromResponse(std::move(response), *fonts, viewport, talon::Page::Subresources::None);
     } else {
         auto url = vireo::urlFromUserInput(target);
         if (!url) {

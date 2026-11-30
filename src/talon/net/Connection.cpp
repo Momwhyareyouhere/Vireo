@@ -6,6 +6,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -68,7 +69,7 @@ void setTimeouts(int fd, std::chrono::milliseconds timeout)
 } // namespace
 
 std::expected<std::unique_ptr<Connection>, std::string>
-Connection::open(const std::string& host, uint16_t port, bool useTls, std::chrono::milliseconds timeout)
+Connection::open(const std::string& host, uint16_t port, bool useTls, std::chrono::milliseconds timeout, std::stop_token stop)
 {
     addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
@@ -82,7 +83,7 @@ Connection::open(const std::string& host, uint16_t port, bool useTls, std::chron
     // Try every address (IPv6 and IPv4) until one connects.
     int fd = -1;
     std::string lastError = "no addresses";
-    for (addrinfo* ai = results; ai; ai = ai->ai_next) {
+    for (addrinfo* ai = results; ai && !stop.stop_requested(); ai = ai->ai_next) {
         fd = ::socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
         if (fd < 0) {
             lastError = errnoString(errno);
@@ -103,7 +104,13 @@ Connection::open(const std::string& host, uint16_t port, bool useTls, std::chron
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
-    std::unique_ptr<Connection> connection(new Connection(fd));
+    if (stop.stop_requested()) {
+        if (fd >= 0)
+            ::close(fd);
+        return std::unexpected("cancelled");
+    }
+
+    std::unique_ptr<Connection> connection(new Connection(fd, timeout, std::move(stop)));
     if (useTls) {
         if (auto result = connection->startTls(host); !result)
             return std::unexpected(result.error());
@@ -172,8 +179,31 @@ std::expected<void, std::string> Connection::writeAll(std::string_view data)
     return {};
 }
 
+// Waits for data in short slices so a stop request is noticed quickly.
+std::expected<void, std::string> Connection::waitReadable()
+{
+    if (m_ssl && SSL_pending(m_ssl) > 0)
+        return {};
+    auto deadline = std::chrono::steady_clock::now() + m_timeout;
+    for (;;) {
+        if (m_stop.stop_requested())
+            return std::unexpected("cancelled");
+        pollfd p { m_fd, POLLIN, 0 };
+        int rc = ::poll(&p, 1, 100);
+        if (rc > 0)
+            return {};
+        if (rc < 0 && errno != EINTR)
+            return std::unexpected("read failed: " + errnoString(errno));
+        if (std::chrono::steady_clock::now() > deadline)
+            return std::unexpected("timed out");
+    }
+}
+
 std::expected<size_t, std::string> Connection::read(char* buffer, size_t size)
 {
+    if (auto ready = waitReadable(); !ready)
+        return std::unexpected(ready.error());
+
     if (m_ssl) {
         size_t got = 0;
         errno = 0;

@@ -159,7 +159,7 @@ std::expected<std::string, std::string> readResponse(Connection& connection)
 std::expected<Response, std::string> fetchHttp(const URL& url, const LoadOptions& options)
 {
     bool useTls = url.scheme() == "https";
-    auto connection = Connection::open(url.hostForConnecting(), url.port(), useTls, options.timeout);
+    auto connection = Connection::open(url.hostForConnecting(), url.port(), useTls, options.timeout, options.stop);
     if (!connection)
         return std::unexpected(connection.error());
 
@@ -193,6 +193,8 @@ std::expected<Response, std::string> load(const URL& startUrl, const LoadOptions
 {
     URL url = startUrl;
     for (int redirects = 0;; ++redirects) {
+        if (options.stop.stop_requested())
+            return std::unexpected("cancelled");
         std::expected<Response, std::string> response;
         if (url.scheme() == "http" || url.scheme() == "https")
             response = fetchHttp(url, options);
@@ -228,8 +230,12 @@ std::vector<std::expected<Response, std::string>> loadAll(const std::vector<URL>
     std::vector<std::expected<Response, std::string>> results(urls.size(), std::unexpected(std::string("not loaded")));
     std::atomic<size_t> next { 0 };
     auto worker = [&] {
-        for (size_t i = next++; i < urls.size(); i = next++)
-            results[i] = load(urls[i], options);
+        for (size_t i = next++; i < urls.size(); i = next++) {
+            if (options.stop.stop_requested())
+                results[i] = std::unexpected(std::string("cancelled"));
+            else
+                results[i] = load(urls[i], options);
+        }
     };
     std::vector<std::jthread> threads;
     size_t count = std::min(parallel, urls.size());

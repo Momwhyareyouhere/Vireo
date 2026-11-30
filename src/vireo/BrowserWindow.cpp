@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <atomic>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <optional>
 #include <vector>
 
@@ -106,6 +109,67 @@ size_t nextCharacter(const std::string& s, size_t pos)
     return pos;
 }
 
+// A page load running on a background thread. The worker fills in results
+// under `mutex` and wakes the window with an SDL event; the window takes
+// ownership of the page, so the two threads never touch the same page.
+struct LoadJob {
+    talon::net::URL url;
+    int historyTarget = -1; // -1: push a new history entry
+    std::mutex mutex;
+    bool pageReady = false, committed = false;
+    std::unique_ptr<talon::layout::FontProvider> fonts; // owned by the page's thread until handed over
+    std::unique_ptr<talon::Page> page;
+    std::string error;
+    size_t pendingImages = 0;
+    bool imagesReady = false, imagesTaken = false;
+    talon::Page::ImageMap images;
+    std::atomic<bool> finished { false };
+};
+
+void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType, std::stop_token stop)
+{
+    auto notify = [eventType] {
+        SDL_Event event {};
+        event.type = eventType;
+        SDL_PushEvent(&event);
+    };
+    talon::net::LoadOptions options;
+    options.stop = stop;
+
+    // FreeType isn't thread-safe, so every load gets its own fonts; the
+    // page keeps using them on the window's thread afterwards.
+    auto fonts = talon::layout::createSystemFontProvider();
+    auto page = talon::Page::load(job.url, *fonts, viewport, options, talon::Page::Subresources::Stylesheets);
+    if (stop.stop_requested()) {
+        job.finished = true;
+        return;
+    }
+
+    std::vector<std::string> images;
+    {
+        std::lock_guard lock(job.mutex);
+        if (page) {
+            images = (*page)->pendingImageUrls();
+            job.pendingImages = images.size();
+            job.page = std::move(*page);
+            job.fonts = std::move(fonts);
+        } else {
+            job.error = page.error();
+        }
+        job.pageReady = true;
+    }
+    notify(); // show the page now; images follow
+
+    if (!images.empty() && !stop.stop_requested()) {
+        auto loaded = talon::Page::fetchImages(images, options);
+        std::lock_guard lock(job.mutex);
+        job.images = std::move(loaded);
+        job.imagesReady = true;
+    }
+    job.finished = true;
+    notify();
+}
+
 struct Button {
     float x, y, size;
     bool contains(float px, float py) const { return px >= x && px < x + size && py >= y && py < y + size; }
@@ -115,6 +179,14 @@ class BrowserWindow {
 public:
     ~BrowserWindow()
     {
+        // Stop and join every load before SDL goes away.
+        if (m_job)
+            m_jobThread.request_stop();
+        for (auto& retired : m_retired)
+            retired.thread.request_stop();
+        m_jobThread = {};
+        m_retired.clear();
+
         for (SDL_Cursor* cursor : { m_arrowCursor, m_handCursor, m_textCursor }) {
             if (cursor)
                 SDL_DestroyCursor(cursor);
@@ -149,6 +221,7 @@ public:
         m_handCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
         m_textCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
         m_fonts = talon::layout::createSystemFontProvider();
+        m_loadEvent = SDL_RegisterEvents(1);
 
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(m_window, &w, &h);
@@ -169,12 +242,19 @@ public:
         render();
         bool running = true;
         while (running) {
+            // Sleep until something happens; while loading, wake ~30 times a
+            // second to animate the progress bar.
             SDL_Event event;
-            if (!SDL_WaitEvent(&event)) // sleep until something happens: no busy loop
+            bool got = m_job ? SDL_WaitEventTimeout(&event, 33) : SDL_WaitEvent(&event);
+            if (!got && !m_job)
                 break;
-            do {
-                running = handle(event) && running;
-            } while (running && SDL_PollEvent(&event));
+            if (got) {
+                do {
+                    running = handle(event) && running;
+                } while (running && SDL_PollEvent(&event));
+            }
+            if (m_job)
+                m_dirty = true;
             if (running && m_dirty)
                 render();
         }
@@ -189,12 +269,23 @@ private:
         return { static_cast<float>(m_canvas.width()), static_cast<float>(std::max(1, m_canvas.height() - kToolbarHeight)) };
     }
 
+    std::unique_ptr<talon::Page> startPage(const talon::net::URL& url)
+    {
+        return talon::Page::fromResponse(htmlResponse(kStartPage, url), *m_fonts, viewport(), talon::Page::Subresources::None);
+    }
+
+    std::unique_ptr<talon::Page> errorPage(const talon::net::URL& url, const std::string& error)
+    {
+        std::string html = "<title>Can't open page</title>"
+                           "<body style='font-family:sans-serif;max-width:640px;margin:80px auto'>"
+                           "<h1 style='color:#b3261e'>Can't open this page</h1><p>"
+            + escapeHtml(error) + "</p><p style='color:#666'>" + escapeHtml(url.serialize()) + "</p>";
+        return talon::Page::fromResponse(htmlResponse(html, url), *m_fonts, viewport(), talon::Page::Subresources::None);
+    }
+
     void showStartPage()
     {
-        auto url = *talon::net::URL::parse("about:home");
-        m_page = talon::Page::fromResponse(htmlResponse(kStartPage, url), *m_fonts, viewport(), false);
-        pushHistory(url);
-        pageChanged();
+        commitPage(startPage(*talon::net::URL::parse("about:home")), nullptr, -1);
     }
 
     void navigate(const std::string& input)
@@ -205,36 +296,110 @@ private:
             m_dirty = true;
             return;
         }
-        load(*url, true);
+        load(*url, -1);
     }
 
-    void load(const talon::net::URL& url, bool addToHistory)
+    // Starts loading `url` in the background. The current page stays
+    // interactive until the new one is ready.
+    void load(const talon::net::URL& url, int historyTarget)
     {
         stopEditing();
+        cancelLoad();
         if (url.serialize() == "about:home") {
-            m_page = talon::Page::fromResponse(htmlResponse(kStartPage, url), *m_fonts, viewport(), false);
-        } else {
-            // Loading blocks for now, so show what we're doing first.
-            m_status = "Loading " + url.serialize() + " ...";
-            SDL_SetWindowTitle(m_window, "Loading... - Vireo");
-            render();
+            commitPage(startPage(url), nullptr, historyTarget);
+            return;
+        }
 
-            auto page = talon::Page::load(url, *m_fonts, viewport());
-            if (page) {
-                m_page = std::move(*page);
-            } else {
-                std::string html = "<title>Can't open page</title>"
-                                   "<body style='font-family:sans-serif;max-width:640px;margin:80px auto'>"
-                                   "<h1 style='color:#b3261e'>Can't open this page</h1><p>"
-                    + escapeHtml(page.error()) + "</p><p style='color:#666'>" + escapeHtml(url.serialize()) + "</p>";
-                m_page = talon::Page::fromResponse(htmlResponse(html, url), *m_fonts, viewport(), false);
+        auto job = std::make_shared<LoadJob>();
+        job->url = url;
+        job->historyTarget = historyTarget;
+        talon::layout::Viewport size = viewport();
+        Uint32 eventType = m_loadEvent;
+        m_jobThread = std::jthread([job, size, eventType](std::stop_token stop) { runLoadJob(*job, size, eventType, stop); });
+        m_job = std::move(job);
+        m_status = "Loading " + url.serialize() + " ...";
+        SDL_SetWindowTitle(m_window, "Loading... - Vireo");
+        m_dirty = true;
+    }
+
+    void cancelLoad()
+    {
+        if (!m_job)
+            return;
+        m_jobThread.request_stop();
+        // Don't wait for the thread here: it notices the stop within ~100 ms
+        // and is joined later, once it has finished.
+        m_retired.push_back({ std::move(m_job), std::move(m_jobThread) });
+        m_job.reset();
+        m_status.clear();
+        updateTitle();
+        m_dirty = true;
+    }
+
+    void reapRetired()
+    {
+        std::erase_if(m_retired, [](const RetiredLoad& r) { return r.job->finished.load(); });
+    }
+
+    // Called on the window's thread when a load job reports progress.
+    void onLoadEvent()
+    {
+        reapRetired();
+        if (!m_job)
+            return;
+
+        bool commitNow = false, haveImages = false;
+        std::unique_ptr<talon::Page> page;
+        std::unique_ptr<talon::layout::FontProvider> fonts;
+        std::string error;
+        talon::Page::ImageMap images;
+        {
+            std::lock_guard lock(m_job->mutex);
+            if (m_job->pageReady && !m_job->committed) {
+                commitNow = true;
+                m_job->committed = true;
+                page = std::move(m_job->page);
+                fonts = std::move(m_job->fonts);
+                error = m_job->error;
+            }
+            if (m_job->imagesReady && !m_job->imagesTaken) {
+                haveImages = true;
+                m_job->imagesTaken = true;
+                images = std::move(m_job->images);
             }
         }
-        m_status.clear();
-        if (addToHistory)
+
+        if (commitNow) {
+            if (page)
+                commitPage(std::move(page), std::move(fonts), m_job->historyTarget);
+            else
+                commitPage(errorPage(m_job->url, error), nullptr, m_job->historyTarget);
+            m_status = m_job->pendingImages ? "Loading " + std::to_string(m_job->pendingImages) + " images ..." : "";
+        }
+        if (haveImages && m_page && !images.empty()) {
+            m_page->addImages(std::move(images));
+            scrollTo(m_scrollY); // the page may have changed height
+        }
+        if (m_job->finished) {
+            m_jobThread = {}; // joins: the thread has already finished its work
+            m_job.reset();
+            m_status.clear();
+        }
+        m_dirty = true;
+    }
+
+    void commitPage(std::unique_ptr<talon::Page> page, std::unique_ptr<talon::layout::FontProvider> fonts, int historyTarget)
+    {
+        // Order matters: the old page uses the old fonts, so it goes first.
+        m_page = std::move(page);
+        m_pageFonts = std::move(fonts);
+        m_page->setViewport(viewport());
+        if (historyTarget < 0) {
             pushHistory(m_page->url());
-        else if (m_historyIndex >= 0)
-            m_history[static_cast<size_t>(m_historyIndex)] = m_page->url();
+        } else {
+            m_historyIndex = historyTarget;
+            m_history[static_cast<size_t>(historyTarget)] = m_page->url();
+        }
         pageChanged();
     }
 
@@ -247,24 +412,26 @@ private:
 
     void goBack()
     {
-        if (m_historyIndex > 0) {
-            --m_historyIndex;
-            load(m_history[static_cast<size_t>(m_historyIndex)], false);
-        }
+        if (m_historyIndex > 0)
+            load(m_history[static_cast<size_t>(m_historyIndex - 1)], m_historyIndex - 1);
     }
 
     void goForward()
     {
-        if (m_historyIndex + 1 < static_cast<int>(m_history.size())) {
-            ++m_historyIndex;
-            load(m_history[static_cast<size_t>(m_historyIndex)], false);
-        }
+        if (m_historyIndex + 1 < static_cast<int>(m_history.size()))
+            load(m_history[static_cast<size_t>(m_historyIndex + 1)], m_historyIndex + 1);
     }
 
     void reload()
     {
         if (m_page)
-            load(m_page->url(), false);
+            load(m_page->url(), m_historyIndex);
+    }
+
+    void updateTitle()
+    {
+        std::string title = m_page && !m_page->title().empty() ? m_page->title() + " - Vireo" : "Vireo";
+        SDL_SetWindowTitle(m_window, title.c_str());
     }
 
     void pageChanged()
@@ -272,8 +439,7 @@ private:
         m_scrollY = 0;
         if (m_page && m_page->url().fragment())
             scrollToFragment(*m_page->url().fragment());
-        std::string title = m_page && !m_page->title().empty() ? m_page->title() + " - Vireo" : "Vireo";
-        SDL_SetWindowTitle(m_window, title.c_str());
+        updateTitle();
         m_dirty = true;
     }
 
@@ -291,7 +457,7 @@ private:
             scrollToFragment(*url.fragment());
             return;
         }
-        load(url, true);
+        load(url, -1);
     }
 
     // --- Scrolling ----------------------------------------------------------
@@ -365,6 +531,10 @@ private:
 
     bool handle(const SDL_Event& event)
     {
+        if (event.type == m_loadEvent) {
+            onLoadEvent();
+            return true;
+        }
         switch (event.type) {
         case SDL_EVENT_QUIT:
             return false;
@@ -436,6 +606,7 @@ private:
         case SDLK_HOME: scrollTo(0); break;
         case SDLK_END: scrollTo(maxScroll()); break;
         case SDLK_BACKSPACE: goBack(); break;
+        case SDLK_ESCAPE: cancelLoad(); break;
         default: break;
         }
         return true;
@@ -547,7 +718,7 @@ private:
             else if (m_forwardButton.contains(x, y))
                 goForward();
             else if (m_reloadButton.contains(x, y))
-                reload();
+                m_job ? cancelLoad() : reload();
             else if (x >= m_field.x && x < m_field.x + m_field.size)
                 startEditing();
             return;
@@ -646,12 +817,26 @@ private:
         chevron(m_backButton, 1, canBack);
         chevron(m_forwardButton, -1, canForward);
 
-        // Reload: a circle with a gap and an arrowhead
         float cx = m_reloadButton.x + 14, cy = m_reloadButton.y + 14;
-        m_canvas.strokeCircle(cx, cy, 7, 2, kIconColor);
-        m_canvas.fillRect(cx + 1, cy - 10, 9, 8, kToolbarColor);
-        m_canvas.drawLine(cx + 1, cy - 7, cx + 6, cy - 10, 2, kIconColor);
-        m_canvas.drawLine(cx + 1, cy - 7, cx + 5, cy - 2, 2, kIconColor);
+        if (m_job) {
+            // Stop: an X
+            m_canvas.drawLine(cx - 6, cy - 6, cx + 6, cy + 6, 2, kIconColor);
+            m_canvas.drawLine(cx - 6, cy + 6, cx + 6, cy - 6, 2, kIconColor);
+        } else {
+            // Reload: a circle with a gap and an arrowhead
+            m_canvas.strokeCircle(cx, cy, 7, 2, kIconColor);
+            m_canvas.fillRect(cx + 1, cy - 10, 9, 8, kToolbarColor);
+            m_canvas.drawLine(cx + 1, cy - 7, cx + 6, cy - 10, 2, kIconColor);
+            m_canvas.drawLine(cx + 1, cy - 7, cx + 5, cy - 2, 2, kIconColor);
+        }
+
+        // Loading: a bar sliding along the bottom of the toolbar
+        if (m_job) {
+            constexpr float kBar = 180;
+            float travel = width + kBar;
+            float x = std::fmod(static_cast<float>(SDL_GetTicks()) * 0.6f, travel) - kBar;
+            m_canvas.fillRect(x, kToolbarHeight - 3, kBar, 3, kFocusColor);
+        }
 
         // Address field
         m_field = { 108, 7, width - 116 };
@@ -691,8 +876,19 @@ private:
     SDL_Cursor* m_handCursor = nullptr;
     SDL_Cursor* m_textCursor = nullptr;
 
-    std::unique_ptr<talon::layout::FontProvider> m_fonts;
+    struct RetiredLoad {
+        std::shared_ptr<LoadJob> job;
+        std::jthread thread;
+    };
+
+    std::unique_ptr<talon::layout::FontProvider> m_fonts;     // the window's own text (toolbar, built-in pages)
+    std::unique_ptr<talon::layout::FontProvider> m_pageFonts; // the current page's fonts (declared before the page)
     std::unique_ptr<talon::Page> m_page;
+
+    Uint32 m_loadEvent = 0;
+    std::shared_ptr<LoadJob> m_job;
+    std::jthread m_jobThread;
+    std::vector<RetiredLoad> m_retired;
     talon::gfx::Canvas m_canvas;
     bool m_dirty = true;
     float m_scrollY = 0;

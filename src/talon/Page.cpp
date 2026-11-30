@@ -257,28 +257,30 @@ std::optional<float> Page::anchorPosition(std::string_view fragment) const
 }
 
 std::expected<std::unique_ptr<Page>, std::string>
-Page::load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewport& viewport)
+Page::load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewport& viewport,
+           const net::LoadOptions& options, Subresources subresources)
 {
     auto start = Clock::now();
-    auto response = net::load(url);
+    auto response = net::load(url, options);
     if (!response)
         return std::unexpected(response.error());
     double loadMs = millisecondsSince(start);
-    auto page = fromResponse(std::move(*response), fonts, viewport);
+    auto page = fromResponse(std::move(*response), fonts, viewport, subresources, options);
     page->m_timings.load = loadMs;
     return page;
 }
 
 std::unique_ptr<Page> Page::fromResponse(net::Response response, layout::FontProvider& fonts,
-                                         const layout::Viewport& viewport, bool loadSubresources)
+                                         const layout::Viewport& viewport, Subresources subresources,
+                                         const net::LoadOptions& options)
 {
     std::unique_ptr<Page> page(new Page(fonts, viewport));
     page->m_response = std::move(response);
-    page->build(loadSubresources);
+    page->build(subresources, options);
     return page;
 }
 
-void Page::build(bool loadSubresources)
+void Page::build(Subresources subresources, const net::LoadOptions& options)
 {
     std::string mime = m_response.mimeType();
     m_encoding = text::detectHtmlEncoding(m_response.body, m_response.charset());
@@ -301,7 +303,7 @@ void Page::build(bool loadSubresources)
 
     start = Clock::now();
     m_resolver = std::make_unique<css::StyleResolver>();
-    loadStylesheets(loadSubresources);
+    loadStylesheets(subresources != Subresources::None, options);
     m_timings.stylesheets = millisecondsSince(start);
 
     start = Clock::now();
@@ -310,14 +312,15 @@ void Page::build(bool loadSubresources)
 
     start = Clock::now();
     m_images = std::make_unique<PageImages>(m_response.url);
-    if (loadSubresources)
-        loadImages();
+    collectImages();
+    if (subresources == Subresources::All)
+        installImages(fetchImages(m_pendingImageUrls, options));
     m_timings.images = millisecondsSince(start);
 
     relayout();
 }
 
-void Page::loadStylesheets(bool fetch)
+void Page::loadStylesheets(bool fetch, const net::LoadOptions& options)
 {
     std::vector<SheetSource> sources;
     gatherStylesheets(*m_document, m_response.url, sources);
@@ -327,7 +330,7 @@ void Page::loadStylesheets(bool fetch)
         if (source.url && fetch)
             urls.push_back(*source.url);
     }
-    auto responses = net::loadAll(urls); // all at once, in parallel
+    auto responses = net::loadAll(urls, options); // all at once, in parallel
 
     size_t next = 0;
     for (const auto& source : sources) {
@@ -354,7 +357,7 @@ void Page::loadStylesheets(bool fetch)
     }
 }
 
-void Page::loadImages()
+void Page::collectImages()
 {
     constexpr size_t kMaxImages = 300;
     std::vector<std::string> urls;
@@ -386,25 +389,45 @@ void Page::loadImages()
     };
     if (m_styled)
         walk(walk, *m_styled);
+    m_pendingImageUrls = std::move(urls);
+}
 
+Page::ImageMap Page::fetchImages(const std::vector<std::string>& urls, const net::LoadOptions& options)
+{
     std::vector<net::URL> parsed;
     for (const auto& url : urls)
         parsed.push_back(*net::URL::parse(url));
-    auto responses = net::loadAll(parsed);
+    auto responses = net::loadAll(parsed, options);
 
     std::vector<std::shared_ptr<const gfx::Image>> decoded(responses.size());
     parallelFor(responses.size(), [&](size_t i) {
-        if (responses[i] && responses[i]->status < 400) {
-            if (auto image = gfx::decodeImage(responses[i]->body))
-                decoded[i] = std::make_shared<const gfx::Image>(std::move(*image));
-        }
+        if (options.stop.stop_requested() || !responses[i] || responses[i]->status >= 400)
+            return;
+        if (auto image = gfx::decodeImage(responses[i]->body))
+            decoded[i] = std::make_shared<const gfx::Image>(std::move(*image));
     });
+
+    ImageMap images;
     for (size_t i = 0; i < urls.size(); ++i) {
-        if (decoded[i]) {
-            m_images->m_images[urls[i]] = std::move(decoded[i]);
-            ++m_timings.imageCount;
-        }
+        if (decoded[i])
+            images[urls[i]] = std::move(decoded[i]);
     }
+    return images;
+}
+
+void Page::installImages(ImageMap images)
+{
+    for (auto& [url, image] : images) {
+        if (m_images->m_images.emplace(url, std::move(image)).second)
+            ++m_timings.imageCount;
+    }
+    m_pendingImageUrls.clear();
+}
+
+void Page::addImages(ImageMap images)
+{
+    installImages(std::move(images));
+    relayout();
 }
 
 void Page::relayout()

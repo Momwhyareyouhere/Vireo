@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
@@ -15,8 +16,9 @@ namespace talon::net {
 // with a timeout on every operation.
 class Connection {
 public:
+    // `stop` cancels waiting for data within ~100 ms.
     static std::expected<std::unique_ptr<Connection>, std::string>
-    open(const std::string& host, uint16_t port, bool useTls, std::chrono::milliseconds timeout);
+    open(const std::string& host, uint16_t port, bool useTls, std::chrono::milliseconds timeout, std::stop_token stop = {});
 
     ~Connection();
     Connection(const Connection&) = delete;
@@ -28,10 +30,14 @@ public:
     std::expected<size_t, std::string> read(char* buffer, size_t size);
 
 private:
-    explicit Connection(int fd) : m_fd(fd) {}
+    Connection(int fd, std::chrono::milliseconds timeout, std::stop_token stop)
+        : m_fd(fd), m_timeout(timeout), m_stop(std::move(stop)) {}
     std::expected<void, std::string> startTls(const std::string& host);
+    std::expected<void, std::string> waitReadable();
 
     int m_fd = -1;
+    std::chrono::milliseconds m_timeout;
+    std::stop_token m_stop;
     ssl_st* m_ssl = nullptr;
 };
 

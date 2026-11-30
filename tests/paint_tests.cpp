@@ -63,7 +63,7 @@ std::unique_ptr<Page> pageFrom(const std::string& html, layout::FontProvider& fo
     response.status = 200;
     response.headers.add("Content-Type", "text/html");
     response.body = html;
-    return Page::fromResponse(std::move(response), fonts, { 200, 100 }, false);
+    return Page::fromResponse(std::move(response), fonts, { 200, 100 }, Page::Subresources::None);
 }
 
 gfx::Canvas render(const Page& page)

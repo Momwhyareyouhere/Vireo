@@ -4,6 +4,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "talon/css/StyleResolver.h"
 #include "talon/dom/Node.h"
@@ -19,6 +21,11 @@ class PageImages;
 // display list. This is the engine's main entry point for a browser.
 class Page {
 public:
+    // What to fetch besides the page itself.
+    enum class Subresources { None, Stylesheets, All };
+
+    using ImageMap = std::unordered_map<std::string, std::shared_ptr<const gfx::Image>>;
+
     struct Timings {
         double load = 0, parse = 0, stylesheets = 0, style = 0, images = 0, layout = 0, paint = 0;
         size_t imageCount = 0;
@@ -26,12 +33,19 @@ public:
 
     // Fetches `url` (following redirects) and builds the page.
     static std::expected<std::unique_ptr<Page>, std::string>
-    load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewport& viewport);
+    load(const net::URL& url, layout::FontProvider& fonts, const layout::Viewport& viewport,
+         const net::LoadOptions& options = {}, Subresources subresources = Subresources::All);
 
-    // Builds a page from an already loaded response (e.g. stdin, built-in
-    // pages). With loadSubresources, also fetches stylesheets and images.
+    // Builds a page from an already loaded response (e.g. stdin, built-in pages).
     static std::unique_ptr<Page> fromResponse(net::Response response, layout::FontProvider& fonts,
-                                              const layout::Viewport& viewport, bool loadSubresources = true);
+                                              const layout::Viewport& viewport, Subresources subresources = Subresources::All,
+                                              const net::LoadOptions& options = {});
+
+    // Images the page shows but hasn't loaded (with Subresources::Stylesheets).
+    // Fetch them with fetchImages() on any thread, then hand them to addImages().
+    const std::vector<std::string>& pendingImageUrls() const { return m_pendingImageUrls; }
+    static ImageMap fetchImages(const std::vector<std::string>& urls, const net::LoadOptions& options = {});
+    void addImages(ImageMap images); // re-runs layout
 
     ~Page();
 
@@ -59,9 +73,10 @@ public:
 private:
     Page(layout::FontProvider& fonts, const layout::Viewport& viewport);
 
-    void build(bool loadSubresources);
-    void loadStylesheets(bool fetch);
-    void loadImages();
+    void build(Subresources subresources, const net::LoadOptions& options);
+    void loadStylesheets(bool fetch, const net::LoadOptions& options);
+    void collectImages();
+    void installImages(ImageMap images);
     void relayout();
 
     layout::FontProvider& m_fonts;
@@ -75,6 +90,7 @@ private:
     std::unique_ptr<css::StyledNode> m_styled;
     std::unique_ptr<layout::LayoutBox> m_layout;
     std::unique_ptr<PageImages> m_images;
+    std::vector<std::string> m_pendingImageUrls;
     paint::DisplayList m_displayList;
     Timings m_timings;
 };

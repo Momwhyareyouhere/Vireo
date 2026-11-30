@@ -251,7 +251,7 @@ int main()
         response.status = 200;
         response.headers.add("Content-Type", "text/html");
         response.body = std::string("<body style='margin:0'><img src='") + kRedGifDataUrl + "' style='width:40px;height:40px'>";
-        auto page = Page::fromResponse(std::move(response), fonts, { 100, 100 }, true);
+        auto page = Page::fromResponse(std::move(response), fonts, { 100, 100 }, Page::Subresources::All);
         expectEqual("image loaded", page->timings().imageCount, 1u);
         gfx::Canvas canvas(100, 100);
         canvas.clear(page->displayList().background);

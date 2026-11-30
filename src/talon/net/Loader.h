@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <expected>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ struct LoadOptions {
     int maxRedirects = 10;
     std::chrono::milliseconds timeout { 15000 };
     std::string userAgent = "Mozilla/5.0 (X11; Linux x86_64) Vireo/0.1 Talon/0.1";
+    std::stop_token stop; // request_stop() on its source cancels loading
 };
 
 // Loads an http:, https: or file: URL, following redirects.

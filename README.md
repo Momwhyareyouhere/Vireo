@@ -58,9 +58,12 @@ ctest --test-dir build                        # run tests
 6. **Images** ✅ PNG, JPEG, GIF, WebP and data: URLs; natural sizes and aspect ratios;
    background-image with repeat, position and size (cover/contain); parallel loading
    of images and stylesheets
-7. **Browser UI**: tabs, non-blocking loading, config file, find in page
-8. **Speed & polish**: forms, caching, profiling
-9. **JavaScript**: much later
+7. **Non-blocking loading** ✅ pages load on a background thread; the page shows as
+   soon as its HTML and CSS are ready and images fill in after; stop button / Esc,
+   cancellation within ~100 ms, progress bar
+8. **Browser UI**: tabs, config file, find in page
+9. **Speed & polish**: forms, caching, connection reuse, profiling
+10. **JavaScript**: much later
 
 ### Known gaps
 
