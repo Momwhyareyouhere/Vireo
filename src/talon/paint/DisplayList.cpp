@@ -185,6 +185,11 @@ private:
             paintLines(box);
             return;
         }
+        if (box.anonymous) {
+            for (const auto& child : box.children)
+                paintBox(*child);
+            return;
+        }
 
         const css::ComputedStyle& s = *box.style;
         const std::string& visibility = prop(s, "visibility");

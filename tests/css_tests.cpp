@@ -175,6 +175,15 @@ int main()
     expectEqual("font shorthand weight", styleOf(plain, "p{font: 600 1em sans-serif}", "p", "font-weight"), "600");
     expectEqual("var() in a list", styleOf(plain, ":root{--w:3px} p{margin:var(--w) 0}", "p", "margin-top"), "3px");
     expectEqual("media too wide skipped", styleOf(plain, "@media (min-width: 2000px){p{color:red}}", "p", "color"), "black");
+    expectEqual("range media: width >=", styleOf(plain, "@media (width >= 1012px){p{color:red}}", "p", "color"), "red");
+    expectEqual("range media: width <=", styleOf(plain, "@media (width <= 1011.98px){p{color:red}}", "p", "color"), "black");
+    expectEqual("range media: between", styleOf(plain, "@media (1000px < width <= 1300px){p{color:red}}", "p", "color"), "red");
+    expectEqual("range media: reversed", styleOf(plain, "@media (2000px <= width){p{color:red}}", "p", "color"), "black");
+    expectEqual("media: em units", styleOf(plain, "@media (min-width: 64em){p{color:red}}", "p", "color"), "red");
+    expectEqual("media: not", styleOf(plain, "@media not all and (max-width: 600px){p{color:red}}", "p", "color"), "red");
+    expectEqual("media: dark scheme skipped", styleOf(plain, "@media (prefers-color-scheme: dark){p{color:red}}", "p", "color"), "black");
+    expectEqual("media: touch-only skipped", styleOf(plain, "@media (hover: none) and (pointer: coarse){p{color:red}}", "p", "color"), "black");
+    expectEqual("media: list, one matches", styleOf(plain, "@media print, (min-width: 100px){p{color:red}}", "p", "color"), "red");
     expectEqual("display none hides", styleOf(plain, "span{display:none}", "s", "color"), "<not rendered>");
     expectEqual("head hidden", styleOf("<title id=t>x</title>", "", "t", "display"), "<not rendered>");
     expectEqual("div is block", styleOf("<div id=d></div>", "", "d", "display"), "block");

@@ -345,6 +345,48 @@ void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std
         setBorderSide(style, std::string_view(name).substr(7), value);
     } else if (name == "font") {
         setFont(style, value);
+    } else if (name == "flex") {
+        // flex: none | auto | <grow> [<shrink>] [<basis>]
+        auto parts = splitValue(value);
+        std::string grow = "0", shrink = "1", basis = "auto";
+        if (parts.size() == 1 && lowercase(parts[0]) == "none") {
+            shrink = "0";
+        } else if (parts.size() == 1 && lowercase(parts[0]) == "auto") {
+            grow = "1";
+        } else {
+            bool sawGrow = false;
+            basis = "0%";
+            for (const std::string& part : parts) {
+                bool isNumber = part.find_first_not_of("0123456789.") == std::string::npos;
+                if (isNumber && !sawGrow) {
+                    grow = part;
+                    sawGrow = true;
+                } else if (isNumber) {
+                    shrink = part;
+                } else {
+                    basis = part;
+                }
+            }
+            if (!sawGrow)
+                grow = "1"; // "flex: 200px" means 1 1 200px
+        }
+        style["flex-grow"] = grow;
+        style["flex-shrink"] = shrink;
+        style["flex-basis"] = basis;
+    } else if (name == "flex-flow") {
+        for (const std::string& part : splitValue(value)) {
+            std::string l = lowercase(part);
+            if (l == "wrap" || l == "nowrap" || l == "wrap-reverse")
+                style["flex-wrap"] = l;
+            else
+                style["flex-direction"] = l;
+        }
+    } else if (name == "gap" || name == "grid-gap") {
+        auto parts = splitValue(value);
+        if (!parts.empty()) {
+            style["row-gap"] = parts[0];
+            style["column-gap"] = parts.size() > 1 ? parts[1] : parts[0];
+        }
     } else if (name == "list-style") {
         for (const std::string& part : splitValue(value)) {
             std::string l = lowercase(part);

@@ -36,6 +36,7 @@ struct Fragment {
 
 struct LineBox {
     Rect rect;
+    float available = 0; // width free for this line (less where floats intrude)
     std::vector<Fragment> fragments;
 };
 
@@ -60,6 +61,7 @@ public:
     const css::ComputedStyle* style = nullptr; // InlineRun uses its parent's
     bool atomic = false;                       // inline-block, table-cell, replaced inline
     bool replaced = false;                     // img, input, svg, ... (no laid-out children)
+    bool anonymous = false;                    // a wrapper box with no element (e.g. text in a flex container)
 
     Rect content;
     Edges margin, border, padding;

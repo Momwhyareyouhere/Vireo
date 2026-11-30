@@ -122,34 +122,116 @@ std::string readIdent(std::string_view text, size_t& pos)
     return out;
 }
 
-// Evaluates a media query list against a screen of the given width.
+// A length in a media query, in px (em and rem are 16px there).
+std::optional<double> mediaLength(std::string_view text)
+{
+    text = trim(text);
+    double value = 0;
+    auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc())
+        return std::nullopt;
+    std::string_view unit = trim(std::string_view(end, static_cast<size_t>(text.data() + text.size() - end)));
+    if (unit == "em" || unit == "rem")
+        value *= 16;
+    return value;
+}
+
+bool compare(double a, std::string_view op, double b)
+{
+    if (op == "<=") return a <= b;
+    if (op == ">=") return a >= b;
+    if (op == "<") return a < b;
+    if (op == ">") return a > b;
+    return a == b;
+}
+
+// One "(feature)" of a media query, for a desktop screen of the given size
+// with a mouse and a light color scheme.
+bool mediaFeatureApplies(std::string_view feature, int viewportWidth, int viewportHeight)
+{
+    std::string f = lowercase(trim(feature));
+    auto sizeOf = [&](std::string_view name) -> std::optional<double> {
+        if (name == "width") return viewportWidth;
+        if (name == "height") return viewportHeight;
+        return std::nullopt;
+    };
+
+    // Range syntax: "width >= 600px", "600px < width", "400px <= width <= 700px"
+    size_t opPos = f.find_first_of("<>=");
+    if (opPos != std::string::npos && f.find(':') == std::string::npos) {
+        std::vector<std::string_view> terms;
+        std::vector<std::string_view> ops;
+        std::string_view rest = f;
+        while (true) {
+            size_t p = rest.find_first_of("<>=");
+            if (p == std::string_view::npos) {
+                terms.push_back(trim(rest));
+                break;
+            }
+            terms.push_back(trim(rest.substr(0, p)));
+            size_t len = (p + 1 < rest.size() && rest[p + 1] == '=') ? 2 : 1;
+            ops.push_back(rest.substr(p, len));
+            rest = rest.substr(p + len);
+        }
+        if (terms.size() != ops.size() + 1)
+            return true;
+        for (size_t i = 0; i < ops.size(); ++i) {
+            auto leftSize = sizeOf(terms[i]);
+            auto rightSize = sizeOf(terms[i + 1]);
+            std::optional<double> a = leftSize ? leftSize : mediaLength(terms[i]);
+            std::optional<double> b = rightSize ? rightSize : mediaLength(terms[i + 1]);
+            if (!a || !b)
+                return true; // a feature we don't evaluate (e.g. aspect-ratio)
+            if (!compare(*a, ops[i], *b))
+                return false;
+        }
+        return true;
+    }
+
+    size_t colon = f.find(':');
+    std::string_view name = trim(std::string_view(f).substr(0, colon));
+    std::string_view value = colon == std::string::npos ? std::string_view {} : trim(std::string_view(f).substr(colon + 1));
+    for (std::string_view prefix : { "min-", "max-" }) {
+        if (name.starts_with(prefix)) {
+            auto size = sizeOf(name.substr(4));
+            auto limit = mediaLength(value);
+            if (size && limit)
+                return prefix == "min-" ? *size >= *limit : *size <= *limit;
+        }
+    }
+    if (name == "prefers-color-scheme")
+        return value != "dark";
+    if (name == "orientation")
+        return value == (viewportWidth >= viewportHeight ? "landscape" : "portrait");
+    if (name == "hover" || name == "any-hover")
+        return value.empty() || value == "hover";
+    if (name == "pointer" || name == "any-pointer")
+        return value.empty() || value == "fine";
+    if (name == "forced-colors" || name == "inverted-colors")
+        return value == "none";
+    return true;
+}
+
+// Evaluates a media query list ("screen and (width >= 600px), print").
 bool mediaApplies(std::string_view query, int viewportWidth)
 {
+    constexpr int viewportHeight = 720;
     query = trim(query);
     if (query.empty())
         return true;
     for (std::string_view part : splitTopLevel(query, ',')) {
         std::string q = lowercase(part);
-        bool applies = true;
-        if (q.starts_with("not ") || q.find("print") != std::string::npos || q.find("speech") != std::string::npos)
-            applies = false;
-        if (q.find("prefers-color-scheme: dark") != std::string::npos || q.find("prefers-color-scheme:dark") != std::string::npos)
-            applies = false;
-        for (std::string_view feature : { "min-width", "max-width" }) {
-            for (size_t pos = q.find(feature); applies && pos != std::string::npos; pos = q.find(feature, pos + 1)) {
-                size_t i = q.find(':', pos);
-                if (i == std::string::npos)
-                    break;
-                std::string_view rest = trim(std::string_view(q).substr(i + 1));
-                double value = 0;
-                auto [end, error] = std::from_chars(rest.data(), rest.data() + rest.size(), value);
-                if (error != std::errc())
-                    continue;
-                if (std::string_view(end, 2) == "em" || std::string_view(end, 3) == "rem")
-                    value *= 16;
-                applies = feature == "min-width" ? viewportWidth >= value : viewportWidth <= value;
-            }
+        bool negated = q.starts_with("not ");
+        bool applies = q.find("print") == std::string::npos && q.find("speech") == std::string::npos;
+        for (size_t open = q.find('('); applies && open != std::string::npos; open = q.find('(', open + 1)) {
+            size_t close = findTopLevel(q, open + 1, ")");
+            if (close == std::string::npos)
+                break;
+            applies = mediaFeatureApplies(std::string_view(q).substr(open + 1, close - open - 1), viewportWidth, viewportHeight);
+            open = close;
         }
+        if (negated)
+            applies = !applies;
         if (applies)
             return true;
     }

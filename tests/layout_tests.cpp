@@ -243,5 +243,87 @@ int main()
     expectEqual("table cells side by side",
                 borderBoxOf("<table><tr><td>aa</td><td id=c>bb</td></tr></table>", "body{margin:0} td{padding:0}", "c"), "16,0 16x20");
 
+    // --- Flexbox ---
+    const char* flexReset = "body{margin:0}";
+    expectEqual("flex row places items side by side",
+                borderBoxOf("<div style='display:flex'><div style='width:100px'></div><div id=b style='width:100px'></div></div>", flexReset, "b"), "100,0 100x0");
+    expectEqual("text becomes an anonymous item",
+                borderBoxOf("<div style='display:flex'>abc<span id=s>de</span></div>", flexReset, "s"), "24,0 16x20");
+    expectEqual("flex: 1 with gap shares the space",
+                borderBoxOf("<div style='display:flex;gap:20px'><div style='flex:1'></div><div style='flex:1'></div><div id=c style='flex:1'></div></div>", flexReset, "c"), "546,0 253x0");
+    expectEqual("flex-grow ratio",
+                borderBoxOf("<div style='display:flex'><div style='flex-grow:1'></div><div id=b style='flex-grow:3'></div></div>", flexReset, "b"), "200,0 600x0");
+    expectEqual("justify-content: center",
+                borderBoxOf("<div style='display:flex;justify-content:center'><div id=a style='width:100px'></div><div style='width:100px'></div></div>", flexReset, "a"), "300,0 100x0");
+    expectEqual("justify-content: space-between",
+                borderBoxOf("<div style='display:flex;justify-content:space-between'><div style='width:100px'></div><div id=b style='width:100px'></div><div style='width:100px'></div></div>", flexReset, "b"), "350,0 100x0");
+    expectEqual("align-items: center",
+                borderBoxOf("<div style='display:flex;height:100px;align-items:center'><div id=a style='height:20px;width:10px'></div></div>", flexReset, "a"), "0,40 10x20");
+    expectEqual("align-self: flex-end",
+                borderBoxOf("<div style='display:flex;height:100px'><div id=a style='height:20px;width:10px;align-self:flex-end'></div></div>", flexReset, "a"), "0,80 10x20");
+    expectEqual("stretch to the tallest item",
+                borderBoxOf("<div style='display:flex'><div id=a>x</div><div style='height:50px'></div></div>", flexReset, "a"), "0,0 8x50");
+    expectEqual("column stacks and stretches",
+                borderBoxOf("<div style='display:flex;flex-direction:column'><div style='height:10px'></div><div id=b style='height:20px'></div></div>", flexReset, "b"), "0,10 800x20");
+    expectEqual("column with align-items: center",
+                borderBoxOf("<div style='display:flex;flex-direction:column;align-items:center'><div id=a>abcd</div></div>", flexReset, "a"), "384,0 32x20");
+    expectEqual("column grows into a fixed height",
+                borderBoxOf("<div style='display:flex;flex-direction:column;height:100px'><div style='height:10px'></div><div id=b style='flex:1'></div></div>", flexReset, "b"), "0,10 800x90");
+    expectEqual("flex-wrap moves items to a new line",
+                borderBoxOf("<div style='display:flex;flex-wrap:wrap'><div style='width:300px;height:10px'></div><div style='width:300px;height:10px'></div><div id=c style='width:300px;height:10px'></div></div>", flexReset, "c"), "0,10 300x10");
+    expectEqual("margin-left: auto pushes right",
+                borderBoxOf("<div style='display:flex'><div style='width:100px'></div><div id=b style='width:100px;margin-left:auto'></div></div>", flexReset, "b"), "700,0 100x0");
+    expectEqual("items shrink to fit",
+                borderBoxOf("<div style='display:flex'><div style='width:400px'></div><div id=b style='width:400px'></div><div style='width:400px'></div></div>", flexReset, "b"), "266,0 266x0");
+    expectEqual("flex: none doesn't shrink",
+                borderBoxOf("<div style='display:flex'><div style='width:500px;flex:none'></div><div id=b style='width:500px;flex:none'></div></div>", flexReset, "b"), "500,0 500x0");
+    expectEqual("never narrower than the longest word",
+                borderBoxOf("<div style='display:flex;width:50px'><div id=a style='flex:1 1 0'>aaaaaaaaaa</div></div>", flexReset, "a"), "0,0 80x20");
+    expectEqual("order",
+                borderBoxOf("<div style='display:flex'><div id=a style='order:2;width:10px'></div><div style='width:10px'></div></div>", flexReset, "a"), "10,0 10x0");
+    expectEqual("row-reverse",
+                borderBoxOf("<div style='display:flex;flex-direction:row-reverse'><div id=a style='width:100px'></div><div style='width:100px'></div></div>", flexReset, "a"), "700,0 100x0");
+    expectEqual("flex container height from its items",
+                borderBoxOf("<div id=c style='display:flex'><div>a</div><div>b<br>c</div></div>", flexReset, "c"), "0,0 800x40");
+    expectEqual("inline-flex shrinks to its items",
+                borderBoxOf("<p><span id=f style='display:inline-flex'><span>ab</span><span>cd</span></span></p>", "body,p{margin:0}", "f"), "0,0 32x20");
+
+    // --- Floats ---
+    {
+        auto page = load("<div id=c><div id=f style='float:left;width:100px;height:50px'></div>aaaa bbbb</div>", flexReset);
+        expectEqual("float placed at the left", rect(findBox(*page->root, "f")->borderBox()), "0,0 100x50");
+        auto run = linesOf(findBox(*page->root, "c"));
+        if (run && !run->lines.empty())
+            expectEqual("text flows beside the float", run->lines[0].fragments[0].rect.x, 100.f);
+        expectEqual("normal parents don't grow around floats", rect(findBox(*page->root, "c")->borderBox()), "0,0 800x20");
+    }
+    {
+        // 120px wide, 100px float, 30px tall: the first two lines sit beside it.
+        auto page = load("<div id=c style='width:120px'><div style='float:left;width:100px;height:30px'></div>aaaa bbbb cccc dddd</div>", flexReset);
+        auto run = linesOf(findBox(*page->root, "c"));
+        expect("three lines", run && run->lines.size() == 3);
+        if (run && run->lines.size() == 3) {
+            expectEqual("line beside float", run->lines[1].fragments[0].rect.x, 100.f);
+            expectEqual("line below float starts at the edge", run->lines[2].fragments[0].rect.x, 0.f);
+            expectEqual("full width below the float", run->lines[2].fragments[0].text, "cccc dddd");
+        }
+    }
+    expectEqual("float right", borderBoxOf("<div id=f style='float:right;width:100px;height:10px'></div>", flexReset, "f"), "700,0 100x10");
+    expectEqual("floats stack side by side",
+                borderBoxOf("<div style='float:left;width:100px;height:10px'></div><div id=f style='float:left;width:100px;height:10px'></div>", flexReset, "f"), "100,0 100x10");
+    expectEqual("float drops below when there's no room",
+                borderBoxOf("<div style='width:150px'><div style='float:left;width:100px;height:10px'></div><div id=f style='float:left;width:100px;height:10px'></div></div>", flexReset, "f"), "0,10 100x10");
+    expectEqual("clear moves below floats",
+                borderBoxOf("<div style='float:left;width:100px;height:50px'></div><div id=b style='clear:both'></div>", flexReset, "b"), "0,50 800x0");
+    expectEqual("overflow: hidden contains floats",
+                borderBoxOf("<div id=c style='overflow:hidden'><div style='float:left;width:10px;height:40px'></div></div>", flexReset, "c"), "0,0 800x40");
+    expectEqual("display: flow-root contains floats",
+                borderBoxOf("<div id=c style='display:flow-root'><div style='float:left;width:10px;height:40px'></div></div>", flexReset, "c"), "0,0 800x40");
+    expectEqual("floats shrink to fit", borderBoxOf("<div id=f style='float:left'>abc</div>", flexReset, "f"), "0,0 24x20");
+    expectEqual("new formatting context sits beside a float",
+                borderBoxOf("<div style='float:left;width:100px;height:50px'></div><div id=b style='overflow:hidden'>x</div>", flexReset, "b"), "100,0 700x20");
+    expectEqual("floated inline element is a block",
+                borderBoxOf("<p><span id=f style='float:right;width:50px'>x</span>text</p>", "body,p{margin:0}", "f"), "750,0 50x20");
+
     return test::summary("layout");
 }
