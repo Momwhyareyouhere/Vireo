@@ -355,8 +355,20 @@ void setFont(PropertyMap& style, std::string_view value)
     style["font-family"] = family;
 }
 
+// Properties Vireo never reads (it doesn't run animations or transitions):
+// not stored, so a "* { transition-duration: 0s }" doesn't cost every element.
+bool ignoredProperty(std::string_view name)
+{
+    return name.starts_with("transition") || name == "animation-duration" || name == "animation-delay" || name == "animation-timing-function"
+        || name == "animation-direction" || name == "animation-play-state" || name == "scroll-behavior" || name == "will-change"
+        || name.starts_with("scroll-snap") || name.starts_with("-webkit-tap-highlight") || name == "-webkit-font-smoothing"
+        || name == "-moz-osx-font-smoothing" || name == "text-rendering" || name == "font-feature-settings" || name == "touch-action";
+}
+
 void applyDeclaration(PropertyMap& style, const ComputedStyle* parent, const std::string& name, const std::string& value)
 {
+    if (ignoredProperty(name))
+        return;
     std::string keyword = lowercase(value);
     if (keyword == "inherit" || (keyword == "unset" && isInherited(name))) {
         const std::string* inherited = parent ? parent->get(name) : nullptr;
@@ -964,10 +976,10 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
     ComputedStyle computed;
     PropertyMap& style = computed.properties;
     if (parent) {
-        for (const auto& [name, value] : parent->properties) {
+        parent->forEach([&](const std::string& name, const std::string& value) {
             if (isInherited(name))
                 style.emplace(name, value);
-        }
+        });
         computed.variables = parent->variables;
     }
 
@@ -1108,6 +1120,17 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
         style["font-size"] = formatPx(parentPx);
     else if (ownFontSize)
         fontSize->second = formatPx(resolveFontSize(fontSize->second, parentPx));
+    // Split off the inherited properties, sharing the parent's map when
+    // they're all the same (they usually are).
+    PropertyMap own, inheritedValues;
+    for (auto& [name, value] : style)
+        (isInherited(name) ? inheritedValues : own).append(std::move(name), std::move(value));
+    own.shrink();
+    computed.properties = std::move(own);
+    if (parent && parent->inherited && *parent->inherited == inheritedValues)
+        computed.inherited = parent->inherited;
+    else
+        computed.inherited = internInherited(std::move(inheritedValues));
     return computed;
 }
 
@@ -1208,6 +1231,23 @@ std::unique_ptr<StyledNode> StyleResolver::generate(const Element& element, cons
     return styled;
 }
 
+// Identical inherited sets (every link's, every <em>'s...) share one map.
+std::shared_ptr<const PropertyMap> StyleResolver::internInherited(PropertyMap values) const
+{
+    size_t hash = values.size();
+    for (const auto& [name, value] : values)
+        hash = hash * 31 + std::hash<std::string> {}(name) * 7 + std::hash<std::string> {}(value);
+    auto [first, last] = m_inheritedMaps.equal_range(hash);
+    for (auto it = first; it != last; ++it) {
+        if (*it->second == values)
+            return it->second;
+    }
+    values.shrink();
+    auto shared = std::make_shared<const PropertyMap>(std::move(values));
+    m_inheritedMaps.emplace(hash, shared);
+    return shared;
+}
+
 void StyleResolver::AncestorFilter::element(const dom::Element& e, int delta)
 {
     add(selectorHash('t', e.tagName()), delta);
@@ -1297,15 +1337,15 @@ StyleResolver::Change compareStyles(const ComputedStyle& a, const ComputedStyle&
     auto note = [&](std::string_view name) {
         change = std::max(change, affectsLayout(name) ? Change::Layout : Change::Paint);
     };
-    for (const auto& [name, value] : a.properties) {
+    a.forEach([&](const std::string& name, const std::string& value) {
         const std::string* other = b.get(name);
         if (!other || *other != value)
             note(name);
-    }
-    for (const auto& [name, value] : b.properties) {
+    });
+    b.forEach([&](const std::string& name, const std::string&) {
         if (!a.get(name))
             note(name);
-    }
+    });
     auto same = [](auto& self, const VariableScope* x, const VariableScope* y) -> bool {
         if (x == y)
             return true;
@@ -1370,6 +1410,7 @@ StyleResolver::Change StyleResolver::restyle(StyledNode& node, const ComputedSty
 std::unique_ptr<StyledNode> StyleResolver::resolve(const dom::Document& document) const
 {
     m_generated.clear();
+    m_inheritedMaps.clear();
     const Element* root = document.documentElement();
     auto filter = std::make_unique<AncestorFilter>();
     m_filter = filter.get();
@@ -1395,11 +1436,15 @@ void dumpStyledTree(const StyledNode& node, std::ostream& out, const ComputedSty
     }
 
     out << indent << '<' << static_cast<const Element*>(node.node)->tagName() << '>';
-    for (const auto& [name, value] : node.style.properties) {
+    std::vector<std::pair<std::string, std::string>> shown;
+    node.style.forEach([&](const std::string& name, const std::string& value) {
         if (const std::string* inherited = parent ? parent->get(name) : nullptr; inherited && *inherited == value)
-            continue;
+            return;
+        shown.push_back({ name, value });
+    });
+    std::sort(shown.begin(), shown.end());
+    for (const auto& [name, value] : shown)
         out << ' ' << name << ": " << value << ';';
-    }
     out << '\n';
     for (const auto& child : node.children)
         dumpStyledTree(*child, out, &node.style, depth + 1);

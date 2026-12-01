@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <iosfwd>
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <array>
 #include <cstdint>
 #include <unordered_map>
@@ -16,7 +18,74 @@
 
 namespace talon::css {
 
-using PropertyMap = std::map<std::string, std::string, std::less<>>;
+// Property name -> value, as a sorted array: a style has ~20 entries, and
+// a std::map node per entry made styled trees several times bigger (and
+// slower to read). Call shrink() once it's complete.
+class PropertyMap {
+public:
+    using value_type = std::pair<std::string, std::string>;
+    using const_iterator = std::vector<value_type>::const_iterator;
+    using iterator = std::vector<value_type>::iterator;
+
+    const_iterator begin() const { return m_entries.begin(); }
+    const_iterator end() const { return m_entries.end(); }
+    iterator begin() { return m_entries.begin(); }
+    iterator end() { return m_entries.end(); }
+    size_t size() const { return m_entries.size(); }
+    bool empty() const { return m_entries.empty(); }
+
+    const_iterator find(std::string_view name) const
+    {
+        auto it = lowerBound(name);
+        return it != m_entries.end() && it->first == name ? it : m_entries.end();
+    }
+    iterator find(std::string_view name)
+    {
+        auto it = lowerBound(name);
+        return it != m_entries.end() && it->first == name ? m_entries.begin() + (it - m_entries.cbegin()) : m_entries.end();
+    }
+    bool contains(std::string_view name) const { return find(name) != end(); }
+
+    std::string& operator[](std::string_view name)
+    {
+        auto it = lowerBound(name);
+        if (it != m_entries.end() && it->first == name)
+            return m_entries[static_cast<size_t>(it - m_entries.cbegin())].second;
+        return m_entries.insert(it, { std::string(name), std::string() })->second;
+    }
+
+    // Like std::map::emplace: doesn't overwrite an existing entry.
+    std::pair<iterator, bool> emplace(std::string_view name, std::string value)
+    {
+        auto it = lowerBound(name);
+        auto index = it - m_entries.cbegin();
+        if (it != m_entries.end() && it->first == name)
+            return { m_entries.begin() + index, false };
+        return { m_entries.insert(it, { std::string(name), std::move(value) }), true };
+    }
+
+    size_t erase(std::string_view name)
+    {
+        auto it = find(name);
+        if (it == m_entries.end())
+            return 0;
+        m_entries.erase(it);
+        return 1;
+    }
+    iterator erase(const_iterator it) { return m_entries.erase(it); }
+
+    void shrink() { m_entries.shrink_to_fit(); }
+    // Adds an entry known to sort after every existing one.
+    void append(std::string name, std::string value) { m_entries.emplace_back(std::move(name), std::move(value)); }
+    friend bool operator==(const PropertyMap&, const PropertyMap&) = default;
+
+private:
+    const_iterator lowerBound(std::string_view name) const
+    {
+        return std::lower_bound(m_entries.begin(), m_entries.end(), name, [](const value_type& e, std::string_view n) { return e.first < n; });
+    }
+    std::vector<value_type> m_entries;
+};
 
 // Custom properties (--name) defined on one element, on top of those it
 // inherits. Pages can define thousands on :root; copying them for every
@@ -37,15 +106,39 @@ struct VariableScope {
 
 struct ComputedStyle {
     // Property name -> computed value. font-size is always resolved to px.
+    // The element's own (non-inherited) properties; while a style is being
+    // computed, all of them.
     PropertyMap properties;
+
+    // Inherited properties (color, font-*, line-height...). Most elements
+    // have the same ones as their parent and share its map: storing them
+    // per element made up most of a styled tree.
+    std::shared_ptr<const PropertyMap> inherited;
 
     // Custom properties, shared with the parent unless this element adds some.
     std::shared_ptr<const VariableScope> variables;
 
     const std::string* get(std::string_view name) const
     {
-        auto it = properties.find(name);
-        return it == properties.end() ? nullptr : &it->second;
+        if (auto it = properties.find(name); it != properties.end())
+            return &it->second;
+        if (inherited) {
+            if (auto it = inherited->find(name); it != inherited->end())
+                return &it->second;
+        }
+        return nullptr;
+    }
+
+    // Every property, own then inherited.
+    template<typename F>
+    void forEach(F&& f) const
+    {
+        for (const auto& [name, value] : properties)
+            f(name, value);
+        if (inherited) {
+            for (const auto& [name, value] : *inherited)
+                f(name, value);
+        }
     }
 };
 
@@ -117,6 +210,8 @@ private:
         std::array<uint16_t, 4096> m_counts {};
     };
     mutable AncestorFilter* m_filter = nullptr; // set while resolve() walks the tree
+    std::shared_ptr<const PropertyMap> internInherited(PropertyMap values) const;
+    mutable std::unordered_multimap<size_t, std::shared_ptr<const PropertyMap>> m_inheritedMaps;
 
     std::unique_ptr<StyledNode> build(const dom::Node& node, const ComputedStyle* parent) const;
     std::unique_ptr<StyledNode> generate(const dom::Element& element, const ComputedStyle& elementStyle, std::string_view pseudo) const;

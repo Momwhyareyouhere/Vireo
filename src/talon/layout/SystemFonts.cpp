@@ -199,7 +199,17 @@ public:
     const Font* withSize(float size) const override;
     ~ShapedFont() override { hb_buffer_destroy(m_buffer); }
 
-    float measure(std::string_view text) const override { return shaped(text).width; }
+    // Layout measures every word: only the width is kept for that.
+    float measure(std::string_view text) const override
+    {
+        if (auto it = m_widths.find(text); it != m_widths.end())
+            return it->second;
+        if (m_widths.size() > 200'000)
+            m_widths.clear();
+        float width = shape(text).width;
+        m_widths.emplace(std::string(text), width);
+        return width;
+    }
     float ascent() const override { return m_primary.ascent; }
     float descent() const override { return m_primary.descent; }
     float lineSpacing() const override { return m_primary.lineSpacing; }
@@ -251,7 +261,13 @@ public:
     }
 
 private:
+    // Glyphs for drawing and carets: kept for recently drawn text only.
     const Shaped& shaped(std::string_view text) const;
+    Shaped shape(std::string_view text) const;
+    struct TextHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const { return std::hash<std::string_view> {}(s); }
+    };
 
     SystemFontProvider& m_provider;
     Face& m_primary;
@@ -260,7 +276,8 @@ private:
     int m_weight;
     bool m_italic;
     hb_buffer_t* m_buffer;
-    mutable std::unordered_map<std::string, Shaped> m_cache;
+    mutable std::unordered_map<std::string, Shaped, TextHash, std::equal_to<>> m_cache;
+    mutable std::unordered_map<std::string, float, TextHash, std::equal_to<>> m_widths;
 };
 
 // Used when no font file can be loaded at all: rough but never crashes.
@@ -592,11 +609,16 @@ const Font* ShapedFont::withSize(float size) const
 
 const Shaped& ShapedFont::shaped(std::string_view text) const
 {
-    if (auto it = m_cache.find(std::string(text)); it != m_cache.end())
+    if (auto it = m_cache.find(text); it != m_cache.end())
         return it->second;
-    if (m_cache.size() > 100'000)
+    // Enough for everything on screen; a page's worth of words isn't kept.
+    if (m_cache.size() >= 4096)
         m_cache.clear();
+    return m_cache.emplace(std::string(text), shape(text)).first->second;
+}
 
+Shaped ShapedFont::shape(std::string_view text) const
+{
     // Split the text into runs that one font can show.
     struct Run {
         size_t start, end;
@@ -646,7 +668,7 @@ const Shaped& ShapedFont::shaped(std::string_view text) const
         }
     }
     result.width = pen;
-    return m_cache.emplace(std::string(text), std::move(result)).first->second;
+    return result;
 }
 
 } // namespace
