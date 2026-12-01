@@ -43,6 +43,7 @@ struct Response {
     std::string reason;
     Headers headers;
     std::string body;         // decoded: no chunking, no gzip
+    bool diverted = false;    // the body went to a LoadOptions::sink instead
 
     std::string mimeType() const; // "text/html" (lowercase, no parameters)
     std::string charset() const;  // from Content-Type, or ""

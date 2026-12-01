@@ -1201,6 +1201,14 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
 
     if (mime.empty() || mime == "text/html" || mime == "application/xhtml+xml") {
         m_source = std::move(decoded);
+    } else if (mime == "image/png" || mime == "image/jpeg" || mime == "image/gif" || mime == "image/webp" || mime == "image/svg+xml") {
+        // An image on its own: shown centered on a dark background.
+        std::string name = m_response.url.path();
+        name = name.substr(name.rfind('/') + 1);
+        m_source = "<!doctype html><title>" + escapeHtml(net::percentDecode(name)) + "</title>"
+            "<body style='margin:0;background:#1e1e1e;display:flex;justify-content:center;align-items:center;min-height:100vh'>"
+            "<img style='max-width:100%' src=\"" + escapeHtml(m_response.url.serialize()) + "\">";
+        m_imageDocument = true;
     } else if (mime.starts_with("text/") || mime.ends_with("json") || mime.ends_with("javascript") || mime.ends_with("xml")) {
         m_source = "<pre style='white-space: pre-wrap; font-family: monospace'>" + escapeHtml(decoded) + "</pre>";
     } else {
@@ -1248,6 +1256,17 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     m_images = std::make_unique<PageImages>(m_response.url);
     m_forms = std::make_unique<PageForms>(*m_document);
     collectImages();
+    if (m_imageDocument) {
+        // The image is the response itself: no need to fetch it again.
+        std::string url = m_response.url.serialize(false);
+        ImageMap own;
+        if (auto image = gfx::decodeImage(m_response.body))
+            own[url] = std::make_shared<const gfx::Image>(std::move(*image));
+        else if (svg::looksLikeSvg(m_response.body))
+            own[url] = svg::decodeSvgImage(m_response.body);
+        if (own[url])
+            installImages(std::move(own));
+    }
     if (subresources == Subresources::All)
         installImages(fetchImages(m_pendingImageUrls, options));
     m_timings.images = millisecondsSince(start);

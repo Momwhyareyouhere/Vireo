@@ -59,7 +59,7 @@ target_compile_options(talon PRIVATE ${VIREO_WARNINGS})
 # ---------------------------------------------------------------------------
 # Vireo: the browser application
 # ---------------------------------------------------------------------------
-add_executable(vireo src/vireo/main.cpp src/vireo/BrowserWindow.cpp src/vireo/Config.cpp src/vireo/Library.cpp)
+add_executable(vireo src/vireo/main.cpp src/vireo/BrowserWindow.cpp src/vireo/Config.cpp src/vireo/Library.cpp src/vireo/Downloads.cpp)
 target_link_libraries(vireo PRIVATE talon SDL3::SDL3)
 target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 
@@ -74,7 +74,7 @@ foreach(name html_parser url http encoding css layout paint image loading svg co
 endforeach()
 
 # The browser application's own logic (config, address bar input)
-add_executable(browser_tests tests/browser_tests.cpp src/vireo/Config.cpp src/vireo/Library.cpp)
+add_executable(browser_tests tests/browser_tests.cpp src/vireo/Config.cpp src/vireo/Library.cpp src/vireo/Downloads.cpp)
 target_include_directories(browser_tests PRIVATE src/vireo)
 target_link_libraries(browser_tests PRIVATE talon)
 add_test(NAME browser COMMAND browser_tests)

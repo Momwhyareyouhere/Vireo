@@ -7,6 +7,8 @@
 #include <thread>
 #include <sstream>
 
+#include <zlib.h>
+
 #include "talon/net/Connection.h"
 #include "talon/net/Cookies.h"
 
@@ -115,15 +117,117 @@ std::expected<Response, std::string> loadFile(const URL& url)
     return response;
 }
 
+// Decodes a body as it streams in: chunked transfer encoding, then gzip or
+// deflate, handing the result to a sink.
+class StreamDecoder {
+public:
+    StreamDecoder(BodySink& sink, bool chunked, std::string_view encoding, std::optional<uint64_t> total)
+        : m_sink(sink), m_chunked(chunked), m_total(encoding.empty() || encoding == "identity" ? total : std::nullopt)
+    {
+        if (encoding == "gzip" || encoding == "x-gzip" || encoding == "deflate") {
+            m_inflating = inflateInit2(&m_zlib, 15 + 32) == Z_OK; // gzip or zlib header, detected
+        }
+    }
+    ~StreamDecoder()
+    {
+        if (m_inflating)
+            inflateEnd(&m_zlib);
+    }
+    StreamDecoder(const StreamDecoder&) = delete;
+    StreamDecoder& operator=(const StreamDecoder&) = delete;
+
+    // False if the sink cancelled or the data is broken.
+    bool feed(std::string_view data)
+    {
+        if (!m_chunked)
+            return emit(data);
+        m_pending.append(data);
+        for (;;) {
+            if (m_state == State::Size) {
+                size_t line = m_pending.find("\r\n");
+                if (line == std::string::npos)
+                    return true;
+                m_remaining = std::strtoull(m_pending.substr(0, line).c_str(), nullptr, 16);
+                m_pending.erase(0, line + 2);
+                m_state = m_remaining == 0 ? State::Done : State::Data;
+            } else if (m_state == State::Data) {
+                if (m_pending.empty())
+                    return true;
+                size_t take = static_cast<size_t>(std::min<uint64_t>(m_remaining, m_pending.size()));
+                if (!emit(std::string_view(m_pending).substr(0, take)))
+                    return false;
+                m_pending.erase(0, take);
+                m_remaining -= take;
+                if (m_remaining == 0)
+                    m_state = State::DataEnd;
+            } else if (m_state == State::DataEnd) {
+                if (m_pending.size() < 2)
+                    return true;
+                m_pending.erase(0, 2);
+                m_state = State::Size;
+            } else {
+                return true; // trailers are ignored
+            }
+        }
+    }
+
+    // A chunked body knows when it's over; others end with Content-Length or the connection.
+    bool done() const { return m_chunked && m_state == State::Done; }
+
+private:
+    bool emit(std::string_view data)
+    {
+        if (!m_inflating)
+            return deliver(data);
+        m_zlib.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
+        m_zlib.avail_in = static_cast<uInt>(data.size());
+        char out[65536];
+        while (m_zlib.avail_in > 0) {
+            m_zlib.next_out = reinterpret_cast<Bytef*>(out);
+            m_zlib.avail_out = sizeof out;
+            int rc = inflate(&m_zlib, Z_NO_FLUSH);
+            if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR)
+                return false;
+            if (!deliver(std::string_view(out, sizeof out - m_zlib.avail_out)))
+                return false;
+            if (rc == Z_STREAM_END || (rc == Z_BUF_ERROR && m_zlib.avail_out != 0))
+                break;
+        }
+        return true;
+    }
+
+    bool deliver(std::string_view data)
+    {
+        if (data.empty())
+            return true;
+        m_received += data.size();
+        return m_sink.write(data, m_received, m_total);
+    }
+
+    enum class State { Size, Data, DataEnd, Done };
+    BodySink& m_sink;
+    bool m_chunked;
+    std::optional<uint64_t> m_total;
+    bool m_inflating = false;
+    z_stream m_zlib {};
+    State m_state = State::Size;
+    uint64_t m_remaining = 0;
+    uint64_t m_received = 0;
+    std::string m_pending;
+};
+
 // Reads until the response is complete. With "Connection: close" the server
 // closes when done, but we stop early once the body is known to be complete.
-std::expected<std::string, std::string> readResponse(Connection& connection)
+// If `sink` wants the body, it streams there and only the headers are returned.
+std::expected<std::string, std::string> readResponse(Connection& connection, BodySink* sink = nullptr, const URL* url = nullptr)
 {
     std::string raw;
     char buffer[65536];
     size_t headerEnd = std::string::npos;
     std::optional<size_t> contentLength;
     bool chunked = false;
+    std::unique_ptr<StreamDecoder> stream; // set once the sink takes the body
+    uint64_t streamed = 0;                 // body bytes read off the wire, while streaming
 
     for (;;) {
         auto n = connection.read(buffer, sizeof buffer);
@@ -131,6 +235,14 @@ std::expected<std::string, std::string> readResponse(Connection& connection)
             return std::unexpected(n.error());
         if (*n == 0)
             break;
+        if (stream) {
+            streamed += *n;
+            if (!stream->feed(std::string_view(buffer, *n)))
+                return std::unexpected("download cancelled");
+            if (stream->done() || (contentLength && streamed >= *contentLength))
+                break;
+            continue;
+        }
         raw.append(buffer, *n);
 
         if (headerEnd == std::string::npos) {
@@ -145,6 +257,22 @@ std::expected<std::string, std::string> readResponse(Connection& connection)
                     contentLength = static_cast<size_t>(std::strtoull(cl->c_str(), nullptr, 10));
                 if (head->status == 204 || head->status == 304 || head->status < 200)
                     break;
+                if (sink && head->status >= 200 && head->status < 300) {
+                    if (url)
+                        head->url = *url;
+                    if (sink->wants(*head)) {
+                        const std::string* encoding = head->headers.get("Content-Encoding");
+                        stream = std::make_unique<StreamDecoder>(*sink, chunked, encoding ? *encoding : "", contentLength);
+                        std::string rest = raw.substr(headerEnd + 4);
+                        raw.resize(headerEnd + 4);
+                        streamed = rest.size();
+                        if (!stream->feed(rest))
+                            return std::unexpected("download cancelled");
+                        if (stream->done() || (contentLength && streamed >= *contentLength))
+                            break;
+                        continue;
+                    }
+                }
             }
         }
 
@@ -187,14 +315,24 @@ std::expected<Response, std::string> fetchHttp(const Request& request, const Loa
     if (auto written = (*connection)->writeAll(head + request.body); !written)
         return std::unexpected(written.error());
 
-    auto raw = readResponse(**connection);
+    bool streamed = false;
+    struct Watch final : BodySink { // notes whether the real sink took the body
+        BodySink* inner;
+        bool& took;
+        Watch(BodySink* i, bool& t) : inner(i), took(t) {}
+        bool wants(const Response& head) override { return took = inner->wants(head); }
+        bool write(std::string_view d, uint64_t r, std::optional<uint64_t> t) override { return inner->write(d, r, t); }
+    } watch(options.sink, streamed);
+    auto raw = readResponse(**connection, options.sink ? &watch : nullptr, &url);
     if (!raw)
         return std::unexpected(raw.error());
 
-    auto response = parseHttpResponse(*raw, request.method == "HEAD");
+    // A streamed body isn't in `raw`: parse the headers alone.
+    auto response = parseHttpResponse(*raw, request.method == "HEAD" || streamed);
     if (!response)
         return std::unexpected(response.error());
     response->url = url;
+    response->diverted = streamed;
     if (options.cookies) {
         for (const std::string& setCookie : response->headers.getAll("Set-Cookie"))
             options.cookies->store(url, setCookie);

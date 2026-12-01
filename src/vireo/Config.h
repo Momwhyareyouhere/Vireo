@@ -18,6 +18,7 @@ struct Config {
     bool restoreSession = true;
     bool cookies = true;
     bool history = true; // remember visited pages
+    std::string downloadDir; // empty: the system's Downloads folder
     float scale = 0; // UI and page scale for the screen; 0 = ask the system (auto)
 
     std::vector<std::string> warnings; // unknown keys and bad values, for the user

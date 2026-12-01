@@ -57,6 +57,10 @@ ctest --test-dir build                          # run tests
 | middle-click or `Ctrl`+click a link | open it in a background tab |
 | drag, double-click, `Ctrl+A` / `Ctrl+C` | select text, select a word, select all / copy |
 | `Space`, arrows, `PgUp`/`PgDn`, `Home`/`End` | scroll |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0`, `Ctrl`+wheel | zoom in / out / reset (per tab) |
+| `Ctrl+D` or the star | bookmark the page (again to remove) |
+| `Ctrl+H`, `Ctrl+Shift+O`, `Ctrl+J` | history, bookmarks, downloads |
+| typing in the address bar | suggestions from bookmarks and history (arrows + `Enter`) |
 | `Ctrl+Q` | quit (open tabs come back next time) |
 
 Settings are in `~/.config/vireo/config`, created with comments on first run:
@@ -70,7 +74,14 @@ window_height = 860
 scroll_step = 60
 restore_session = true
 cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/cookies
+history = true           # remember visited pages (~/.local/share/vireo/history)
+scale = auto             # high-DPI: auto asks the system, or e.g. 1.5 / 2
+download_dir =           # empty: your Downloads folder
 ```
+
+Downloads (attachments and files Vireo can't show, like archives and PDFs)
+stream straight to disk while you keep browsing; they show in a bar at the
+bottom and on `about:downloads`.
 
 ## Roadmap
 
@@ -136,10 +147,14 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
     web fonts from @font-face (WOFF2, WOFF, TTF/OTF; weight ranges, unicode-range),
     text selection by dragging or double-click, select all and copy
 
+17. **Browser features** ✅ zoom (re-rendered, not stretched), sharp high-DPI rendering
+    of pages and Vireo's own UI, saved history with about:history, bookmarks (star,
+    about:bookmarks, start page), address bar suggestions, downloads streamed to disk
+    with progress (download bar, about:downloads, cancel, show in folder), images
+    opened on their own
+
 ### Next, in order
 
-17. **Browser features**: bookmarks, saved history, downloads, zoom, sharp rendering
-    on high-DPI screens
 18. **Speed**: connection reuse (keep-alive), HTTP cache, profiling and tuning
 19. **JavaScript**: our own engine (tokenizer, parser, interpreter, garbage
     collector), then DOM bindings, events, timers and fetch; QuickJS as a fallback
@@ -155,6 +170,8 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
 - **Paint**: animated GIFs, partial opacity on images, CSS masks; scale/rotate/skew
   transforms, inset box-shadows, per-side colors on rounded borders, conic gradients,
   sticky with bottom/left/right, :hover with sibling combinators (`:hover + x`).
+- **Browser features**: resuming downloads, per-site zoom, bookmark folders and
+  editing titles, @media rules re-checked after zooming, a PDF viewer.
 - **Text**: right-to-left line order (bidi; Arabic and Hebrew words come out left to
   right), vertical text, hyphenation, fonts for non-Latin unicode-range subsets,
   font-display, selection inside form fields, triple-click, auto-scroll while dragging.

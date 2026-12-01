@@ -190,6 +190,7 @@ private:
     void collectImages();
     void loadFonts(const net::LoadOptions& options);
     std::vector<css::FontFace> m_fontFaces; // from every stylesheet
+    bool m_imageDocument = false;           // the response is an image, shown on its own
     void installImages(ImageMap images);
     void relayout();
 

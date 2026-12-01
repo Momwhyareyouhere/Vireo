@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <expected>
+#include <functional>
+#include <fstream>
 #include <ctime>
 #include <atomic>
 #include <cmath>
@@ -17,6 +20,7 @@
 
 #include "talon/gfx/Path.h"
 #include "Config.h"
+#include "Downloads.h"
 #include "Library.h"
 #include "UrlInput.h"
 #include "talon/Page.h"
@@ -33,6 +37,7 @@ constexpr int kTabStripHeight = 34;
 constexpr int kToolbarHeight = 44;
 constexpr int kChromeHeight = kTabStripHeight + kToolbarHeight;
 constexpr int kFindBarHeight = 38;
+constexpr int kShelfHeight = 44;
 constexpr int kFieldHeight = 30;
 constexpr float kMaxTabWidth = 220;
 
@@ -84,6 +89,7 @@ const char* kStartPage = R"HTML(<!doctype html>
   <li><code>Ctrl+L</code> address bar &middot; <code>Ctrl+F</code> find &middot; <code>F3</code> next match</li>
   <li><code>Alt+Left</code> / <code>Alt+Right</code> back / forward &middot; <code>F5</code> reload &middot; <code>Esc</code> stop</li>
   <li>Middle-click or <code>Ctrl</code>+click a link: open it in a new tab</li>
+  <li><code>Ctrl+D</code> bookmark &middot; <code>Ctrl+H</code> history &middot; <code>Ctrl+J</code> downloads &middot; <code>Ctrl+=</code> / <code>Ctrl+-</code> zoom</li>
   <li><code>Space</code>, arrows, <code>PgUp</code>/<code>PgDn</code>, <code>Home</code>/<code>End</code> scroll &middot; <code>Ctrl+Q</code> quit</li>
 </ul>
 <p>Type words instead of a URL to search the web. Settings live in <code>~/.config/vireo/config</code>.</p>
@@ -238,10 +244,106 @@ struct LoadJob {
     size_t pendingImages = 0;
     bool imagesReady = false, imagesTaken = false;
     talon::Page::ImageMap images;
+    std::shared_ptr<Download> download; // set when the response turned out to be a download
     std::atomic<bool> finished { false };
 };
 
-void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType, talon::net::CookieJar* cookies, std::stop_token stop)
+// Writes a response body to a file in the downloads folder, if it's a
+// download; the load job then belongs to the downloads list, not the tab.
+class DownloadSink final : public talon::net::BodySink {
+public:
+    DownloadSink(LoadJob& job, std::filesystem::path dir, int id, std::stop_token stop, std::function<void()> notify)
+        : m_job(job), m_dir(std::move(dir)), m_id(id), m_stop(std::move(stop)), m_notify(std::move(notify))
+    {
+    }
+
+    bool wants(const talon::net::Response& head) override
+    {
+        if (m_stop.stop_requested() || !shouldDownload(head))
+            return false;
+        auto d = std::make_shared<Download>();
+        d->id = m_id;
+        d->url = head.url.serialize();
+        std::error_code error;
+        std::filesystem::create_directories(m_dir, error);
+        d->path = uniquePath(m_dir, downloadFileName(head));
+        d->name = d->path.filename().string();
+        m_file.open(partPath(*d), std::ios::binary | std::ios::trunc);
+        if (!m_file) {
+            d->state = Download::State::Failed;
+            d->error = "can't write to " + m_dir.string();
+        }
+        {
+            std::lock_guard lock(m_job.mutex);
+            m_job.download = d;
+        }
+        m_download = std::move(d);
+        m_notify();
+        return true;
+    }
+
+    bool write(std::string_view data, uint64_t received, std::optional<uint64_t> total) override
+    {
+        if (!m_file)
+            return false;
+        m_file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        m_download->received = received;
+        if (total)
+            m_download->total = static_cast<int64_t>(*total);
+        auto now = std::chrono::steady_clock::now();
+        if (now - m_lastNotify > std::chrono::milliseconds(150)) {
+            m_lastNotify = now;
+            m_notify();
+        }
+        return m_file.good() && !m_stop.stop_requested();
+    }
+
+    // After the load: keep the file or clean up.
+    void finish(const std::expected<talon::net::Response, std::string>& result)
+    {
+        if (!m_download)
+            return;
+        Download& d = *m_download;
+        bool ok = m_file.good() && result.has_value();
+        m_file.close();
+        std::error_code error;
+        if (ok) {
+            std::filesystem::rename(partPath(d), d.path, error);
+            ok = !error;
+        }
+        if (ok) {
+            d.state = Download::State::Done;
+        } else {
+            std::filesystem::remove(partPath(d), error);
+            if (d.state == Download::State::Running) {
+                if (m_stop.stop_requested()) {
+                    d.state = Download::State::Cancelled;
+                } else {
+                    std::lock_guard lock(d.mutex);
+                    d.error = result ? "can't save the file" : result.error();
+                    d.state = Download::State::Failed;
+                }
+            }
+        }
+    }
+
+    bool took() const { return m_download != nullptr; }
+
+private:
+    static std::filesystem::path partPath(const Download& d) { return d.path.string() + ".part"; }
+
+    LoadJob& m_job;
+    std::filesystem::path m_dir;
+    int m_id;
+    std::stop_token m_stop;
+    std::function<void()> m_notify;
+    std::shared_ptr<Download> m_download;
+    std::ofstream m_file;
+    std::chrono::steady_clock::time_point m_lastNotify {};
+};
+
+void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType, talon::net::CookieJar* cookies,
+                std::filesystem::path downloadDir, int downloadId, std::stop_token stop)
 {
     auto notify = [&] {
         SDL_Event event {};
@@ -255,8 +357,24 @@ void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType
 
     // FreeType isn't thread-safe, so every load gets its own fonts; the page
     // keeps using them on the window's thread afterwards.
+    DownloadSink sink(job, std::move(downloadDir), downloadId, stop, notify);
+    options.sink = &sink;
+    auto response = talon::net::load(job.request, options);
+    if (sink.took()) { // a download, written to disk while it loaded
+        sink.finish(response);
+        job.finished = true;
+        notify();
+        return;
+    }
+    options.sink = nullptr;
+    if (stop.stop_requested()) {
+        job.finished = true;
+        return;
+    }
     auto fonts = talon::layout::createSystemFontProvider();
-    auto page = talon::Page::load(job.request, *fonts, viewport, options, talon::Page::Subresources::Stylesheets);
+    std::expected<std::unique_ptr<talon::Page>, std::string> page = std::unexpected(response ? std::string() : response.error());
+    if (response)
+        page = talon::Page::fromResponse(std::move(*response), *fonts, viewport, talon::Page::Subresources::Stylesheets, options);
     if (stop.stop_requested()) {
         job.finished = true;
         return;
@@ -637,7 +755,7 @@ private:
 
     talon::layout::Viewport viewport() const
     {
-        int pageHeight = m_ui.height() - kChromeHeight - (m_findOpen ? kFindBarHeight : 0);
+        int pageHeight = m_ui.height() - kChromeHeight - (m_findOpen ? kFindBarHeight : 0) - shelfHeight();
         return { static_cast<float>(m_ui.width()), static_cast<float>(std::max(1, pageHeight)) };
     }
 
@@ -659,6 +777,20 @@ private:
             html = historyPage(m_history, static_cast<int64_t>(std::time(nullptr)));
         } else if (address == "about:bookmarks") {
             html = bookmarksPage(m_bookmarks);
+        } else if (address.starts_with("about:downloads")) {
+            // ?cancel=ID and ?show=ID come from the page's own links.
+            auto id = [&](std::string_view key) {
+                size_t at = address.find(key);
+                return at == std::string::npos ? 0 : std::atoi(address.c_str() + at + key.size());
+            };
+            if (int cancel = id("cancel="))
+                cancelDownload(cancel);
+            if (Download* d = downloadById(id("show=")))
+                showInFolder(*d);
+            html = downloadsPage(downloadList());
+            if (address != "about:downloads")
+                return talon::Page::fromResponse(htmlResponse(html, *talon::net::URL::parse("about:downloads")), *m_fonts, viewport(),
+                                                 talon::Page::Subresources::None);
         } else {
             return nullptr;
         }
@@ -683,6 +815,136 @@ private:
         if (m_keepLibrary)
             writeFile(bookmarksPath(), m_bookmarks.serialize());
         m_dirty = true;
+    }
+
+    // --- Downloads -------------------------------------------------------------
+
+    // If the tab's load turned into a download, it moves to the downloads
+    // list (and keeps going); the tab keeps the page it had.
+    bool adoptDownload(Tab& t)
+    {
+        std::shared_ptr<Download> download;
+        {
+            std::lock_guard lock(t.job->mutex);
+            download = t.job->download;
+        }
+        if (!download)
+            return false;
+        bool finished = t.job->finished;
+        m_downloads.push_back({ download, finished ? nullptr : std::move(t.job), finished ? std::jthread {} : std::move(t.jobThread) });
+        t.job.reset();
+        t.jobThread = {};
+        t.status = finished ? "" : "Downloading " + download->name;
+        bool shelfWasOpen = m_shelfOpen;
+        m_shelfOpen = true;
+        if (!t.page) // a new tab opened just for the download
+            commitPage(t, builtinPage(*talon::net::URL::parse("about:downloads")), nullptr, -1);
+        if (!shelfWasOpen)
+            fit(tab()); // the page area got shorter
+        refreshDownloadsPage();
+        updateTitle();
+        m_dirty = true;
+        return true;
+    }
+
+    std::vector<Download*> downloadList() const
+    {
+        std::vector<Download*> list;
+        for (const auto& entry : m_downloads)
+            list.push_back(entry.download.get());
+        return list;
+    }
+
+    // An open about:downloads page shows the new state.
+    void refreshDownloadsPage()
+    {
+        for (auto& t : m_tabs) {
+            if (t->page && t->page->url().serialize() == "about:downloads" && !t->job) {
+                float scroll = t->scrollY;
+                commitPage(*t, builtinPage(t->page->url()), nullptr, t->historyIndex);
+                t->scrollY = std::min(scroll, maxScroll(*t));
+            }
+        }
+    }
+
+    Download* downloadById(int id)
+    {
+        for (auto& entry : m_downloads) {
+            if (entry.download->id == id)
+                return entry.download.get();
+        }
+        return nullptr;
+    }
+
+    void cancelDownload(int id)
+    {
+        for (auto& entry : m_downloads) {
+            if (entry.download->id == id && entry.job)
+                entry.thread.request_stop();
+        }
+    }
+
+    void showInFolder(const Download& d)
+    {
+        std::string folder = "file://" + d.path.parent_path().string();
+        SDL_OpenURL(folder.c_str());
+    }
+
+    int shelfHeight() const { return m_shelfOpen && !m_downloads.empty() ? kShelfHeight : 0; }
+
+    void drawShelf()
+    {
+        m_shelfItems.clear();
+        if (!shelfHeight())
+            return;
+        auto width = static_cast<float>(m_ui.width());
+        float top = static_cast<float>(m_ui.height() - kShelfHeight);
+        m_ui.fillRect(0, top, width, 1, m_theme.border);
+        m_ui.fillRect(0, top + 1, width, kShelfHeight - 1, m_theme.toolbar);
+        const auto& nameFont = uiFont(13);
+        const auto& infoFont = uiFont(11);
+        constexpr float kItemWidth = 250;
+        float x = 8;
+        for (size_t i = m_downloads.size(); i-- > 0 && x + kItemWidth < width - 40;) {
+            Download& d = *m_downloads[i].download;
+            Rect r { x, top + 5, kItemWidth, kShelfHeight - 10 };
+            m_ui.fillRect(r.x, r.y, r.w, r.h, m_theme.tab);
+            drawText(d.name, r.x + 10, r.y + 15, r.w - 20, m_theme.text, nameFont);
+            drawText(d.status(), r.x + 10, r.y + 29, r.w - 20, d.state == Download::State::Failed ? Color { 200, 60, 50, 255 } : m_theme.mutedText, infoFont);
+            if (d.state == Download::State::Running) {
+                int64_t total = d.total;
+                float fraction = total > 0 ? std::min(1.f, static_cast<float>(d.received.load()) / static_cast<float>(total)) : 0.3f;
+                m_ui.fillRect(r.x, r.y + r.h - 3, r.w * fraction, 3, m_theme.focus);
+            }
+            m_shelfItems.push_back({ r, i });
+            x += kItemWidth + 8;
+        }
+        m_shelfClose = { width - 34, top + 8, 26, 28 };
+        float cx = m_shelfClose.x + 13, cy = m_shelfClose.y + 14;
+        m_ui.drawLine(cx - 5, cy - 5, cx + 5, cy + 5, 1.5f, m_theme.icon);
+        m_ui.drawLine(cx - 5, cy + 5, cx + 5, cy - 5, 1.5f, m_theme.icon);
+    }
+
+    bool shelfClicked(float x, float y)
+    {
+        if (!shelfHeight() || y < static_cast<float>(m_ui.height() - kShelfHeight))
+            return false;
+        if (m_shelfClose.contains(x, y)) {
+            m_shelfOpen = false;
+            fit(tab());
+        } else {
+            for (const auto& [rect, index] : m_shelfItems) {
+                if (!rect.contains(x, y))
+                    continue;
+                Download& d = *m_downloads[index].download;
+                if (d.state == Download::State::Done)
+                    showInFolder(d);
+                else
+                    openTab("about:downloads", true);
+            }
+        }
+        m_dirty = true;
+        return true;
     }
 
     // --- Address bar suggestions ----------------------------------------------
@@ -795,7 +1057,11 @@ private:
         size.height /= t.zoom;
         Uint32 eventType = m_loadEvent;
         talon::net::CookieJar* cookies = m_config.cookies ? &m_cookies : nullptr;
-        t.jobThread = std::jthread([job, size, eventType, cookies](std::stop_token stop) { runLoadJob(*job, size, eventType, cookies, stop); });
+        std::filesystem::path downloadDir = downloadDirectory(m_config.downloadDir);
+        int downloadId = ++m_downloadCounter;
+        t.jobThread = std::jthread([job, size, eventType, cookies, downloadDir, downloadId](std::stop_token stop) {
+            runLoadJob(*job, size, eventType, cookies, downloadDir, downloadId, stop);
+        });
         t.job = std::move(job);
         t.status = "Loading " + url.serialize() + " ...";
         if (!m_tabs.empty() && &t == &tab())
@@ -807,7 +1073,7 @@ private:
     // and is joined once it has finished.
     void retireJob(Tab& t)
     {
-        if (!t.job)
+        if (!t.job || adoptDownload(t))
             return;
         t.jobThread.request_stop();
         m_retired.push_back({ std::move(t.job), std::move(t.jobThread) });
@@ -839,9 +1105,26 @@ private:
     void onLoadEvent(const void* jobPointer)
     {
         reapRetired();
+        for (auto& entry : m_downloads) { // progress of a download
+            if (entry.job.get() == jobPointer) {
+                if (entry.job->finished) {
+                    entry.thread = {};
+                    entry.job.reset();
+                    for (auto& t : m_tabs) { // "Downloading x" is over
+                        if (t->status == "Downloading " + entry.download->name)
+                            t->status.clear();
+                    }
+                    refreshDownloadsPage();
+                }
+                m_dirty = true;
+                return;
+            }
+        }
         Tab* t = tabForJob(jobPointer);
         if (!t)
             return; // a cancelled load
+        if (adoptDownload(*t))
+            return;
         LoadJob& job = *t->job;
 
         bool commitNow = false, haveImages = false;
@@ -1309,6 +1592,10 @@ private:
             toggleBookmark();
             return true;
         }
+        if (ctrl && key == SDLK_J) {
+            openTab("about:downloads", true);
+            return true;
+        }
         if (ctrl && key == SDLK_H) {
             openTab("about:history", true);
             return true;
@@ -1485,7 +1772,7 @@ private:
     }
 
     float pageTop() const { return static_cast<float>(kChromeHeight); }
-    float pageBottom() const { return static_cast<float>(m_ui.height() - (m_findOpen ? kFindBarHeight : 0)); }
+    float pageBottom() const { return static_cast<float>(m_ui.height() - (m_findOpen ? kFindBarHeight : 0) - shelfHeight()); }
 
     std::optional<talon::net::URL> linkAt(float x, float y) const
     {
@@ -1566,6 +1853,9 @@ private:
             if (!m_addressField.contains(x, y))
                 m_suggestions.clear();
         }
+
+        if (button == SDL_BUTTON_LEFT && shelfClicked(x, y))
+            return true;
 
         // Tab strip: click selects, middle-click or the x closes, + opens.
         if (y < kTabStripHeight) {
@@ -1717,6 +2007,7 @@ private:
         drawToolbar();
         if (m_findOpen)
             drawFindBar();
+        drawShelf();
         drawSuggestions();
 
         SDL_UpdateTexture(m_texture, nullptr, m_canvas.pixels(), m_canvas.width() * 4);
@@ -2045,6 +2336,16 @@ private:
     bool m_findOpen = false;
     bool m_findDirty = false;
     std::vector<talon::Page::TextMatch> m_matches;
+    struct DownloadEntry {
+        std::shared_ptr<Download> download;
+        std::shared_ptr<LoadJob> job; // until its thread is done
+        std::jthread thread;
+    };
+    std::vector<DownloadEntry> m_downloads;
+    int m_downloadCounter = 0;
+    bool m_shelfOpen = false;
+    std::vector<std::pair<Rect, size_t>> m_shelfItems; // drawn items -> index in m_downloads
+    Rect m_shelfClose;
     History m_history;
     Bookmarks m_bookmarks;
     bool m_keepLibrary = false;        // read and write the history/bookmark files

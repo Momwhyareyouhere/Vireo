@@ -2,7 +2,11 @@
 #include <string>
 
 #include "Config.h"
+#include "Downloads.h"
 #include "Library.h"
+#include <filesystem>
+#include <unistd.h>
+
 #include "Test.h"
 #include "UrlInput.h"
 #include "talon/Page.h"
@@ -137,6 +141,48 @@ int main()
         expect("bookmarks page", vireo::bookmarksPage(bookmarks).find("https://rust-lang.org/") != std::string::npos);
         expect("empty start page section", vireo::bookmarksSection({}).empty());
         expect("history off", !vireo::parseConfig("history = no\n").history);
+    }
+
+    // --- Downloads ---
+    {
+        auto head = [](std::string url, std::string type, std::string disposition = "") {
+            talon::net::Response r;
+            r.url = *talon::net::URL::parse(url);
+            r.status = 200;
+            if (!type.empty())
+                r.headers.add("Content-Type", type);
+            if (!disposition.empty())
+                r.headers.add("Content-Disposition", disposition);
+            return r;
+        };
+        expect("HTML is shown", !vireo::shouldDownload(head("https://x/", "text/html; charset=utf-8")));
+        expect("images are shown", !vireo::shouldDownload(head("https://x/a.png", "image/png")));
+        expect("JSON is shown", !vireo::shouldDownload(head("https://x/a", "application/json")));
+        expect("zip is downloaded", vireo::shouldDownload(head("https://x/a.zip", "application/zip")));
+        expect("PDF is downloaded", vireo::shouldDownload(head("https://x/a.pdf", "application/pdf")));
+        expect("attachment is downloaded", vireo::shouldDownload(head("https://x/a.txt", "text/plain", "attachment; filename=a.txt")));
+        expect("inline isn't", !vireo::shouldDownload(head("https://x/a.txt", "text/plain", "inline")));
+
+        expectEqual("name from the URL", vireo::downloadFileName(head("https://x/files/My%20Report.pdf?x=1", "application/pdf")), "My Report.pdf");
+        expectEqual("name from Content-Disposition", vireo::downloadFileName(head("https://x/get?id=4", "", "attachment; filename=\"data; v2.csv\"")), "data; v2.csv");
+        expectEqual("filename* wins", vireo::downloadFileName(head("https://x/", "", "attachment; filename=\"naive.txt\"; filename*=UTF-8''na%C3%AFve.txt")), "na\xC3\xAFve.txt");
+        expectEqual("no directories", vireo::downloadFileName(head("https://x/", "", "attachment; filename=\"../../.bashrc\"")), "_.._.bashrc");
+        expectEqual("no hidden files", vireo::downloadFileName(head("https://x/.env", "")), "env");
+        expectEqual("fallback name", vireo::downloadFileName(head("https://x/", "")), "download");
+
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / ("vireo-test-" + std::to_string(::getpid()));
+        std::filesystem::create_directories(dir);
+        expectEqual("free name", vireo::uniquePath(dir, "a.zip").filename().string(), "a.zip");
+        vireo::writeFile(dir / "a.zip", "x");
+        expectEqual("taken name", vireo::uniquePath(dir, "a.zip").filename().string(), "a (1).zip");
+        vireo::writeFile(dir / "b.tar.gz", "x");
+        expectEqual("double extension", vireo::uniquePath(dir, "b.tar.gz").filename().string(), "b (1).tar.gz");
+        std::filesystem::remove_all(dir);
+
+        expectEqual("bytes", vireo::formatBytes(512), "512 bytes");
+        expectEqual("megabytes", vireo::formatBytes(3 * 1024 * 1024 + 300 * 1024), "3.3 MB");
+        expectEqual("configured folder", vireo::downloadDirectory("/tmp/dl").string(), "/tmp/dl");
+        expectEqual("download_dir in config", vireo::parseConfig("download_dir = ~/Stuff\n").downloadDir, "~/Stuff");
     }
 
     return test::summary("browser");

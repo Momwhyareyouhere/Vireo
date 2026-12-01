@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "Test.h"
 #include "talon/Page.h"
@@ -18,6 +19,101 @@ using test::expectEqual;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+
+// A server that answers every connection with the same raw response.
+class CannedServer {
+public:
+    explicit CannedServer(std::string response) : m_response(std::move(response))
+    {
+        m_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(m_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(m_fd, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(m_fd, 8);
+        socklen_t length = sizeof address;
+        ::getsockname(m_fd, reinterpret_cast<sockaddr*>(&address), &length);
+        m_port = ntohs(address.sin_port);
+        m_thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                int client = ::accept(m_fd, nullptr, nullptr);
+                if (client < 0)
+                    return;
+                char buffer[4096];
+                ::recv(client, buffer, sizeof buffer, 0);
+                for (size_t sent = 0; sent < m_response.size();) { // in pieces, like a real network
+                    ssize_t n = ::send(client, m_response.data() + sent, std::min<size_t>(1000, m_response.size() - sent), MSG_NOSIGNAL);
+                    if (n <= 0)
+                        break;
+                    sent += static_cast<size_t>(n);
+                }
+                ::close(client);
+            }
+        });
+    }
+    ~CannedServer()
+    {
+        m_thread.request_stop();
+        ::shutdown(m_fd, SHUT_RDWR);
+        ::close(m_fd);
+    }
+    net::URL url() const { return *net::URL::parse("http://127.0.0.1:" + std::to_string(m_port) + "/files/report.bin"); }
+
+private:
+    std::string m_response;
+    int m_fd = -1;
+    int m_port = 0;
+    std::jthread m_thread;
+};
+
+std::string gzip(std::string_view data)
+{
+    z_stream z {};
+    deflateInit2(&z, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY);
+    std::string out(deflateBound(&z, data.size()) + 32, '\0');
+    z.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
+    z.avail_in = static_cast<uInt>(data.size());
+    z.next_out = reinterpret_cast<Bytef*>(out.data());
+    z.avail_out = static_cast<uInt>(out.size());
+    deflate(&z, Z_FINISH);
+    out.resize(z.total_out);
+    deflateEnd(&z);
+    return out;
+}
+
+std::string chunked(std::string_view data, size_t size)
+{
+    std::string out;
+    for (size_t i = 0; i < data.size(); i += size) {
+        std::string_view piece = data.substr(i, size);
+        char hex[16];
+        std::snprintf(hex, sizeof hex, "%zx", piece.size());
+        out += std::string(hex) + "\r\n" + std::string(piece) + "\r\n";
+    }
+    return out + "0\r\n\r\n";
+}
+
+// Collects a streamed body.
+struct Collect final : net::BodySink {
+    bool take = true;
+    size_t cancelAfter = SIZE_MAX;
+    std::string data;
+    std::string mime;
+    std::optional<uint64_t> total;
+    bool wants(const net::Response& head) override
+    {
+        mime = head.mimeType();
+        return take;
+    }
+    bool write(std::string_view d, uint64_t, std::optional<uint64_t> t) override
+    {
+        data.append(d);
+        total = t;
+        return data.size() < cancelAfter;
+    }
+};
 
 // A server that accepts connections and never answers.
 class SilentServer {
@@ -133,6 +229,45 @@ int main()
         for (const auto& item : page->displayList().items)
             imageItems += item.kind == paint::DisplayItem::Kind::Image;
         expectEqual("both <img> elements now paint", imageItems, 2);
+    }
+
+    // --- Streaming bodies to a sink (downloads) ---
+    {
+        std::string payload;
+        for (int i = 0; i < 20000; ++i)
+            payload += "line " + std::to_string(i) + "\n";
+
+        CannedServer plain("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + std::to_string(payload.size())
+                           + "\r\n\r\n" + payload);
+        Collect sink;
+        net::LoadOptions options;
+        options.sink = &sink;
+        auto response = net::load(plain.url(), options);
+        expect("streamed load succeeds", response.has_value());
+        expect("response says it was diverted", response && response->diverted && response->body.empty());
+        expect("sink got the whole body", sink.data == payload);
+        expect("sink knew the total", sink.total && *sink.total == payload.size());
+        expectEqual("sink saw the headers", sink.mime, "application/octet-stream");
+
+        CannedServer zipped("HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            + chunked(gzip(payload), 777));
+        Collect unzip;
+        options.sink = &unzip;
+        response = net::load(zipped.url(), options);
+        expect("chunked + gzip streams decoded", response && response->diverted && unzip.data == payload);
+        expect("compressed: total unknown", !unzip.total);
+
+        Collect decline;
+        decline.take = false;
+        options.sink = &decline;
+        response = net::load(plain.url(), options);
+        expect("a declined body loads normally", response && !response->diverted && response->body == payload && decline.data.empty());
+
+        Collect cancel;
+        cancel.cancelAfter = 5000;
+        options.sink = &cancel;
+        response = net::load(plain.url(), options);
+        expect("the sink can cancel", !response.has_value() && cancel.data.size() < payload.size());
     }
 
     return test::summary("loading");

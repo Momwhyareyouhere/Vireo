@@ -58,6 +58,9 @@ scale = auto
 # Remember the pages you visit (~/.local/share/vireo/history); see Ctrl+H.
 history = true
 
+# Where downloads go. Empty: your Downloads folder (XDG user dirs).
+download_dir =
+
 # Let sites store cookies (needed to stay logged in). Long-lived cookies
 # are kept in ~/.local/share/vireo/cookies.
 cookies = true
@@ -115,6 +118,8 @@ Config parseConfig(std::string_view text)
             int step = static_cast<int>(config.scrollStep);
             integer(step, 1, 2000);
             config.scrollStep = static_cast<float>(step);
+        } else if (key == "download_dir") {
+            config.downloadDir = value;
         } else if (key == "scale") {
             float n = 0;
             auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), n);
