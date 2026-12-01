@@ -24,7 +24,7 @@ tests/         engine tests and sample pages
 
 ## Build
 
-Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType, fontconfig, SDL3, libpng,
+Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType, fontconfig, HarfBuzz, SDL3, libpng,
 libjpeg-turbo, giflib and libwebp
 (`pacman -S cmake openssl zlib freetype2 fontconfig harfbuzz sdl3 libpng libjpeg-turbo giflib libwebp`).
 
