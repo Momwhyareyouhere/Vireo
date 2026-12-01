@@ -180,6 +180,22 @@ std::expected<void, std::string> Connection::writeAll(std::string_view data)
 }
 
 // Waits for data in short slices so a stop request is noticed quickly.
+bool Connection::idleAndOpen() const
+{
+    if (m_ssl && SSL_pending(m_ssl) > 0)
+        return false;
+    char byte;
+    ssize_t n = ::recv(m_fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0)
+        return false; // the server closed it
+    if (n < 0)
+        return errno == EAGAIN || errno == EWOULDBLOCK; // nothing waiting: open
+    // Bytes waiting: with TLS 1.3 that's normal (session tickets sent after
+    // the handshake, which OpenSSL reads along with the next response);
+    // on plain HTTP it's unasked-for junk.
+    return m_ssl != nullptr;
+}
+
 std::expected<void, std::string> Connection::waitReadable()
 {
     if (m_ssl && SSL_pending(m_ssl) > 0)

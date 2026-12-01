@@ -29,6 +29,18 @@ public:
     // Reads up to `size` bytes. Returns 0 when the peer closed the connection.
     std::expected<size_t, std::string> read(char* buffer, size_t size);
 
+    // For a kept-alive connection used by another load: its cancellation
+    // and timeout.
+    void rebind(std::stop_token stop, std::chrono::milliseconds timeout)
+    {
+        m_stop = std::move(stop);
+        m_timeout = timeout;
+    }
+
+    // An idle connection is still usable if the server hasn't closed it
+    // (or sent anything unasked).
+    bool idleAndOpen() const;
+
 private:
     Connection(int fd, std::chrono::milliseconds timeout, std::stop_token stop)
         : m_fd(fd), m_timeout(timeout), m_stop(std::move(stop)) {}

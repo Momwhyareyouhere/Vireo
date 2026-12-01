@@ -4,6 +4,7 @@
 #include <atomic>
 #include <fstream>
 #include <optional>
+#include <mutex>
 #include <thread>
 #include <sstream>
 
@@ -216,10 +217,67 @@ private:
     std::string m_pending;
 };
 
+// Kept-alive connections waiting for the next request to the same server.
+class ConnectionPool {
+public:
+    std::unique_ptr<Connection> take(const std::string& key)
+    {
+        std::lock_guard lock(m_mutex);
+        auto now = std::chrono::steady_clock::now();
+        std::erase_if(m_idle, [&](const Idle& i) { return now - i.since > kMaxIdle; });
+        for (auto it = m_idle.rbegin(); it != m_idle.rend(); ++it) {
+            if (it->key != key)
+                continue;
+            auto connection = std::move(it->connection);
+            m_idle.erase(std::next(it).base());
+            if (connection->idleAndOpen())
+                return connection;
+            return nullptr; // closed by the server; the caller opens a new one
+        }
+        return nullptr;
+    }
+
+    void give(std::string key, std::unique_ptr<Connection> connection)
+    {
+        std::lock_guard lock(m_mutex);
+        size_t sameHost = static_cast<size_t>(std::count_if(m_idle.begin(), m_idle.end(), [&](const Idle& i) { return i.key == key; }));
+        if (sameHost >= kPerHost)
+            return;
+        if (m_idle.size() >= kTotal)
+            m_idle.erase(m_idle.begin()); // the oldest
+        m_idle.push_back({ std::move(key), std::move(connection), std::chrono::steady_clock::now() });
+    }
+
+private:
+    // Servers usually close idle connections after 5-60 s; don't hold them long.
+    static constexpr auto kMaxIdle = std::chrono::seconds(30);
+    static constexpr size_t kPerHost = 6, kTotal = 24;
+    struct Idle {
+        std::string key;
+        std::unique_ptr<Connection> connection;
+        std::chrono::steady_clock::time_point since;
+    };
+    std::mutex m_mutex;
+    std::vector<Idle> m_idle;
+};
+
+ConnectionPool& pool()
+{
+    static ConnectionPool instance;
+    return instance;
+}
+
+// How a response's reading ended.
+struct ReadInfo {
+    bool framed = false; // the body ended by its length (not by closing): the connection can be reused
+    bool anyBytes = false;
+};
+
 // Reads until the response is complete. With "Connection: close" the server
 // closes when done, but we stop early once the body is known to be complete.
 // If `sink` wants the body, it streams there and only the headers are returned.
-std::expected<std::string, std::string> readResponse(Connection& connection, BodySink* sink = nullptr, const URL* url = nullptr)
+std::expected<std::string, std::string> readResponse(Connection& connection, ReadInfo& info, bool headRequest, BodySink* sink = nullptr,
+                                                     const URL* url = nullptr)
 {
     std::string raw;
     char buffer[65536];
@@ -234,13 +292,16 @@ std::expected<std::string, std::string> readResponse(Connection& connection, Bod
         if (!n)
             return std::unexpected(n.error());
         if (*n == 0)
-            break;
+            break; // closed: fine for "read until close" bodies, but not reusable
+        info.anyBytes = true;
         if (stream) {
             streamed += *n;
             if (!stream->feed(std::string_view(buffer, *n)))
                 return std::unexpected("download cancelled");
-            if (stream->done() || (contentLength && streamed >= *contentLength))
+            if (stream->done() || (contentLength && streamed >= *contentLength)) {
+                info.framed = true;
                 break;
+            }
             continue;
         }
         raw.append(buffer, *n);
@@ -255,8 +316,10 @@ std::expected<std::string, std::string> readResponse(Connection& connection, Bod
                     chunked = te->find("chunked") != std::string::npos;
                 else if (const std::string* cl = head->headers.get("Content-Length"))
                     contentLength = static_cast<size_t>(std::strtoull(cl->c_str(), nullptr, 10));
-                if (head->status == 204 || head->status == 304 || head->status < 200)
+                if (head->status == 204 || head->status == 304 || head->status < 200 || headRequest) {
+                    info.framed = true; // no body
                     break;
+                }
                 if (sink && head->status >= 200 && head->status < 300) {
                     if (url)
                         head->url = *url;
@@ -268,8 +331,10 @@ std::expected<std::string, std::string> readResponse(Connection& connection, Bod
                         streamed = rest.size();
                         if (!stream->feed(rest))
                             return std::unexpected("download cancelled");
-                        if (stream->done() || (contentLength && streamed >= *contentLength))
+                        if (stream->done() || (contentLength && streamed >= *contentLength)) {
+                            info.framed = true;
                             break;
+                        }
                         continue;
                     }
                 }
@@ -277,10 +342,14 @@ std::expected<std::string, std::string> readResponse(Connection& connection, Bod
         }
 
         size_t bodyLength = raw.size() - (headerEnd + 4);
-        if (contentLength && bodyLength >= *contentLength)
+        if (contentLength && bodyLength >= *contentLength) {
+            info.framed = bodyLength == *contentLength; // more would be junk
             break;
-        if (chunked && endsWith(raw, "0\r\n\r\n") && decodeChunked(std::string_view(raw).substr(headerEnd + 4)))
+        }
+        if (chunked && endsWith(raw, "0\r\n\r\n") && decodeChunked(std::string_view(raw).substr(headerEnd + 4))) {
+            info.framed = true;
             break;
+        }
     }
     return raw;
 }
@@ -289,9 +358,7 @@ std::expected<Response, std::string> fetchHttp(const Request& request, const Loa
 {
     const URL& url = request.url;
     bool useTls = url.scheme() == "https";
-    auto connection = Connection::open(url.hostForConnecting(), url.port(), useTls, options.timeout, options.stop);
-    if (!connection)
-        return std::unexpected(connection.error());
+    std::string poolKey = url.scheme() + "://" + url.hostForConnecting() + ":" + std::to_string(url.port());
 
     std::string head;
     head += request.method + " " + url.pathAndQuery() + " HTTP/1.1\r\n";
@@ -309,35 +376,62 @@ std::expected<Response, std::string> fetchHttp(const Request& request, const Loa
         head += header.name + ": " + header.value + "\r\n";
     if (request.method != "GET" && request.method != "HEAD")
         head += "Content-Length: " + std::to_string(request.body.size()) + "\r\n";
-    head += "Connection: close\r\n";
-    head += "\r\n";
+    head += "\r\n"; // HTTP/1.1 keeps the connection open by default
 
-    if (auto written = (*connection)->writeAll(head + request.body); !written)
-        return std::unexpected(written.error());
+    bool headRequest = request.method == "HEAD";
+    for (int attempt = 0;; ++attempt) {
+        // A kept-alive connection first; a server may have closed it just
+        // now, so a failure before any reply is retried on a new one.
+        std::unique_ptr<Connection> connection = attempt == 0 ? pool().take(poolKey) : nullptr;
+        bool reused = connection != nullptr;
+        if (connection) {
+            connection->rebind(options.stop, options.timeout);
+        } else {
+            auto opened = Connection::open(url.hostForConnecting(), url.port(), useTls, options.timeout, options.stop);
+            if (!opened)
+                return std::unexpected(opened.error());
+            connection = std::move(*opened);
+        }
 
-    bool streamed = false;
-    struct Watch final : BodySink { // notes whether the real sink took the body
-        BodySink* inner;
-        bool& took;
-        Watch(BodySink* i, bool& t) : inner(i), took(t) {}
-        bool wants(const Response& head) override { return took = inner->wants(head); }
-        bool write(std::string_view d, uint64_t r, std::optional<uint64_t> t) override { return inner->write(d, r, t); }
-    } watch(options.sink, streamed);
-    auto raw = readResponse(**connection, options.sink ? &watch : nullptr, &url);
-    if (!raw)
-        return std::unexpected(raw.error());
+        if (auto written = connection->writeAll(head + request.body); !written) {
+            if (reused)
+                continue;
+            return std::unexpected(written.error());
+        }
 
-    // A streamed body isn't in `raw`: parse the headers alone.
-    auto response = parseHttpResponse(*raw, request.method == "HEAD" || streamed);
-    if (!response)
-        return std::unexpected(response.error());
-    response->url = url;
-    response->diverted = streamed;
-    if (options.cookies) {
-        for (const std::string& setCookie : response->headers.getAll("Set-Cookie"))
-            options.cookies->store(url, setCookie);
+        bool streamed = false;
+        struct Watch final : BodySink { // notes whether the real sink took the body
+            BodySink* inner;
+            bool& took;
+            Watch(BodySink* i, bool& t) : inner(i), took(t) {}
+            bool wants(const Response& h) override { return took = inner->wants(h); }
+            bool write(std::string_view d, uint64_t r, std::optional<uint64_t> t) override { return inner->write(d, r, t); }
+        } watch(options.sink, streamed);
+        ReadInfo info;
+        auto raw = readResponse(*connection, info, headRequest, options.sink ? &watch : nullptr, &url);
+        if (reused && !info.anyBytes && !options.stop.stop_requested())
+            continue; // the kept-alive connection was dead
+        if (!raw)
+            return std::unexpected(raw.error());
+
+        // A streamed body isn't in `raw`: parse the headers alone.
+        auto response = parseHttpResponse(*raw, headRequest || streamed);
+        if (!response)
+            return std::unexpected(response.error());
+        response->url = url;
+        response->diverted = streamed;
+        if (options.cookies) {
+            for (const std::string& setCookie : response->headers.getAll("Set-Cookie"))
+                options.cookies->store(url, setCookie);
+        }
+
+        const std::string* connectionHeader = response->headers.get("Connection");
+        bool serverCloses = connectionHeader && connectionHeader->find("close") != std::string::npos;
+        bool http10 = raw->starts_with("HTTP/1.0") && !(connectionHeader && connectionHeader->find("keep-alive") != std::string::npos);
+        if (info.framed && !serverCloses && !http10 && !options.stop.stop_requested())
+            pool().give(std::move(poolKey), std::move(connection));
+        return response;
     }
-    return response;
 }
 
 } // namespace

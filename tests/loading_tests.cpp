@@ -1,11 +1,13 @@
 // Cancellation, timeouts and two-stage page loading.
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <thread>
 
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -94,6 +96,77 @@ std::string chunked(std::string_view data, size_t size)
     }
     return out + "0\r\n\r\n";
 }
+
+// Answers requests on kept-alive connections and counts the connections.
+// mode: 0 = keep alive, 1 = say "Connection: close", 2 = close silently
+// after each response (a server that dropped an idle connection).
+class KeepAliveServer {
+public:
+    explicit KeepAliveServer(int mode) : m_mode(mode)
+    {
+        m_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(m_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(m_fd, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(m_fd, 8);
+        socklen_t length = sizeof address;
+        ::getsockname(m_fd, reinterpret_cast<sockaddr*>(&address), &length);
+        m_port = ntohs(address.sin_port);
+        m_thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                int client = ::accept(m_fd, nullptr, nullptr);
+                if (client < 0)
+                    return;
+                ++connections;
+                // The client's pool keeps the connection open: wake up now and
+                // then to notice the server shutting down.
+                timeval wait { 0, 100000 };
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+                std::string pending;
+                char buffer[4096];
+                for (;;) {
+                    while (pending.find("\r\n\r\n") == std::string::npos && !stop.stop_requested()) {
+                        ssize_t n = ::recv(client, buffer, sizeof buffer, 0);
+                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                            continue;
+                        if (n <= 0)
+                            break;
+                        pending.append(buffer, static_cast<size_t>(n));
+                    }
+                    size_t end = pending.find("\r\n\r\n");
+                    if (end == std::string::npos)
+                        break;
+                    pending.erase(0, end + 4);
+                    ++requests;
+                    std::string body = "response " + std::to_string(requests.load());
+                    std::string reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: " + std::to_string(body.size()) + "\r\n"
+                        + (m_mode == 1 ? "Connection: close\r\n" : "") + "\r\n" + body;
+                    ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+                    if (m_mode != 0)
+                        break;
+                }
+                ::close(client);
+            }
+        });
+    }
+    ~KeepAliveServer()
+    {
+        m_thread.request_stop();
+        ::shutdown(m_fd, SHUT_RDWR);
+        ::close(m_fd);
+    }
+    net::URL url(int i) const { return *net::URL::parse("http://127.0.0.1:" + std::to_string(m_port) + "/r" + std::to_string(i)); }
+    std::atomic<int> connections { 0 }, requests { 0 };
+
+private:
+    int m_mode;
+    int m_fd = -1;
+    int m_port = 0;
+    std::jthread m_thread;
+};
 
 // Collects a streamed body.
 struct Collect final : net::BodySink {
@@ -268,6 +341,31 @@ int main()
         options.sink = &cancel;
         response = net::load(plain.url(), options);
         expect("the sink can cancel", !response.has_value() && cancel.data.size() < payload.size());
+    }
+
+    // --- Keep-alive ---
+    {
+        KeepAliveServer server(0);
+        bool allOk = true;
+        for (int i = 0; i < 4; ++i) {
+            auto r = net::load(server.url(i));
+            allOk = allOk && r && r->body == "response " + std::to_string(i + 1);
+        }
+        expect("keep-alive: every response right", allOk);
+        expectEqual("keep-alive: one connection for four requests", server.connections.load(), 1);
+
+        KeepAliveServer closing(1);
+        for (int i = 0; i < 3; ++i)
+            (void)net::load(closing.url(i));
+        expectEqual("Connection: close is honored", closing.connections.load(), 3);
+
+        KeepAliveServer dropping(2);
+        bool dropOk = true;
+        for (int i = 0; i < 3; ++i) {
+            auto r = net::load(dropping.url(i));
+            dropOk = dropOk && r && r->status == 200;
+        }
+        expect("a silently closed connection is replaced", dropOk);
     }
 
     return test::summary("loading");
