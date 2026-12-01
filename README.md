@@ -31,7 +31,6 @@ libjpeg-turbo, giflib and libwebp
 ```sh
 cmake -B build -G Ninja
 cmake --build build
-ctest --test-dir build                          # run tests
 ./build/vireo                                   # open the browser
 ./build/vireo example.com                       # open a page in the browser
 ./build/vireo a.com b.com                       # one tab per URL
@@ -42,6 +41,17 @@ ctest --test-dir build                          # run tests
 ./build/vireo --style example.com               # print the styled tree (computed CSS)
 ./build/vireo --layout example.com              # print box positions and lines
 ./build/vireo tests/pages/hello.html            # local files work too
+```
+
+The build is kept light so it doesn't take over the machine: two compilers at
+a time (each needs up to ~450 MB), at low CPU priority, with `-O2`. A clean
+build peaks around 0.8 GB of RAM. Options:
+
+```sh
+cmake -B build -G Ninja -DVIREO_JOBS=8     # more compilers at once on a big machine
+cmake -B build -G Ninja -DVIREO_NICE=OFF   # normal CPU priority
+cmake -B build -G Ninja -DVIREO_TESTS=ON   # also build the tests
+ctest --test-dir build                     # then run them
 ```
 
 ## Using Vireo

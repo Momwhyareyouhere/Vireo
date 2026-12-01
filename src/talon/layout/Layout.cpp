@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <format>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <set>
@@ -2786,8 +2786,10 @@ float tableIntrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum)
 
 std::string formatRect(const Rect& r)
 {
-    return std::format("({:g}, {:g}) {:g}x{:g}", std::round(r.x * 100) / 100, std::round(r.y * 100) / 100,
-                       std::round(r.width * 100) / 100, std::round(r.height * 100) / 100);
+    char buffer[128];
+    std::snprintf(buffer, sizeof buffer, "(%g, %g) %gx%g", std::round(r.x * 100) / 100, std::round(r.y * 100) / 100,
+                  std::round(r.width * 100) / 100, std::round(r.height * 100) / 100);
+    return buffer;
 }
 
 } // namespace

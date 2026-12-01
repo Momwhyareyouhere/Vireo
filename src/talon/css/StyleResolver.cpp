@@ -5,9 +5,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cctype>
-#include <format>
 #include <tuple>
 #include <ostream>
 
@@ -712,7 +712,19 @@ double resolveFontSize(std::string_view value, double parentPx)
 
 std::string formatPx(double px)
 {
-    return std::format("{}px", std::round(px * 100) / 100);
+    // Two decimals at most, no trailing zeros: "12px", "12.5px", "0.33px"
+    char buffer[64];
+    std::snprintf(buffer, sizeof buffer, "%.2f", std::round(px * 100) / 100);
+    std::string out = buffer;
+    while (out.find('.') != std::string::npos && (out.back() == '0' || out.back() == '.')) {
+        bool dot = out.back() == '.';
+        out.pop_back();
+        if (dot)
+            break;
+    }
+    if (out == "-0")
+        out = "0";
+    return out + "px";
 }
 
 // Replaces var(--name, fallback) with custom property values.

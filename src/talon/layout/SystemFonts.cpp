@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <format>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -347,7 +347,7 @@ public:
 
     const Font& font(const FontDescription& d) override
     {
-        std::string key = std::format("{}|{}|{}|{}", d.families, d.weight, d.italic, d.size);
+        std::string key = d.families + "|" + std::to_string(d.weight) + "|" + std::to_string(d.italic) + "|" + std::to_string(d.size);
         if (auto it = m_fonts.find(key); it != m_fonts.end())
             return *it->second;
 
@@ -482,7 +482,7 @@ private:
         }
         if (!best)
             return nullptr;
-        std::string key = std::format("web:{}|{}", best->id, d.size);
+        std::string key = "web:" + std::to_string(best->id) + "|" + std::to_string(d.size);
         if (auto it = m_faces.find(key); it != m_faces.end())
             return it->second.get();
         auto face = std::make_unique<Face>();
@@ -515,7 +515,7 @@ private:
     {
         if (!m_ready || file.first.empty())
             return nullptr;
-        std::string key = std::format("{}|{}|{}", file.first, file.second, size);
+        std::string key = file.first + "|" + std::to_string(file.second) + "|" + std::to_string(size);
         if (auto it = m_faces.find(key); it != m_faces.end())
             return it->second.get();
         auto face = std::make_unique<Face>();
@@ -534,7 +534,7 @@ private:
 
     std::pair<std::string, int> match(const FontDescription& d)
     {
-        std::string key = std::format("{}|{}|{}", d.families, d.weight, d.italic);
+        std::string key = d.families + "|" + std::to_string(d.weight) + "|" + std::to_string(d.italic);
         if (auto it = m_matches.find(key); it != m_matches.end())
             return it->second;
 

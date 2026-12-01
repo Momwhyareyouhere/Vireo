@@ -601,11 +601,11 @@ public:
         render();
         bool running = true;
         while (running) {
-            // Sleep until something happens; while a tab loads, wake ~30
-            // times a second to animate the progress indicators.
+            // Sleep until something happens; while a tab loads, wake ~20
+            // times a second to animate the loading bar (tabs and toolbar only).
             SDL_Event event;
             bool anyLoading = std::any_of(m_tabs.begin(), m_tabs.end(), [](const auto& t) { return t->loading(); });
-            bool got = anyLoading ? SDL_WaitEventTimeout(&event, 33) : SDL_WaitEvent(&event);
+            bool got = anyLoading ? SDL_WaitEventTimeout(&event, 50) : SDL_WaitEvent(&event);
             if (!got && !anyLoading)
                 break;
             if (got) {
@@ -613,10 +613,10 @@ public:
                     running = handle(event) && running;
                 } while (running && SDL_PollEvent(&event));
             }
-            if (anyLoading)
-                m_dirty = true;
             if (running && m_dirty)
                 render();
+            else if (running && anyLoading)
+                renderChrome();
             if (running && snapshotReady())
                 running = false;
         }
@@ -2011,6 +2011,27 @@ private:
         drawSuggestions();
 
         SDL_UpdateTexture(m_texture, nullptr, m_canvas.pixels(), m_canvas.width() * 4);
+        present();
+    }
+
+    // Only the tabs and toolbar (the loading animation): the page isn't
+    // drawn again, which keeps loading light on the CPU.
+    void renderChrome()
+    {
+        if (!m_suggestions.empty()) { // the dropdown lies over the page
+            render();
+            return;
+        }
+        drawTabStrip();
+        drawToolbar();
+        int rows = std::min(m_canvas.height(), static_cast<int>(std::ceil(static_cast<float>(kChromeHeight) * m_scale)));
+        SDL_Rect area { 0, 0, m_canvas.width(), rows };
+        SDL_UpdateTexture(m_texture, &area, m_canvas.pixels(), m_canvas.width() * 4);
+        present();
+    }
+
+    void present()
+    {
         SDL_RenderClear(m_renderer);
         SDL_RenderTexture(m_renderer, m_texture, nullptr, nullptr);
         SDL_RenderPresent(m_renderer);
