@@ -1,3 +1,5 @@
+#include <sstream>
+#include <fstream>
 // Vireo: a lightweight, fast, hackable web browser.
 //
 //   vireo [url]                      open the browser window
@@ -11,6 +13,7 @@
 #include "BrowserWindow.h"
 #include "UrlInput.h"
 #include "talon/Page.h"
+#include "talon/js/Realm.h"
 #include "talon/dom/Node.h"
 
 namespace {
@@ -31,6 +34,7 @@ void printUsage(std::ostream& out)
            "  --source           print the decoded page source\n"
            "  --style            print the styled tree (computed CSS)\n"
            "  --layout           print the layout tree (box positions and lines)\n"
+           "  --js=FILE          run a JavaScript file (console output to stdout); - for stdin\n"
            "\n"
            "Other options:\n"
            "  --width=N          viewport width (default 1280)\n"
@@ -41,6 +45,36 @@ void printUsage(std::ostream& out)
            "  --time             print timings for each step (stderr)\n"
            "  --version          print the version and exit\n"
            "  -h, --help         print this help and exit\n";
+}
+
+// vireo --js=FILE: runs a script in Talon's JavaScript engine.
+int runScript(const std::string& path)
+{
+    std::string source;
+    if (path == "-") {
+        std::stringstream in;
+        in << std::cin.rdbuf();
+        source = in.str();
+    } else {
+        std::ifstream file(path);
+        if (!file) {
+            std::cerr << "vireo: cannot read " << path << "\n";
+            return 1;
+        }
+        std::stringstream in;
+        in << file.rdbuf();
+        source = in.str();
+    }
+    talon::js::Realm realm;
+    realm.console = [](std::string_view level, std::string_view text) {
+        (level == "error" || level == "warn" ? std::cerr : std::cout) << text << "\n";
+    };
+    auto result = realm.evaluate(source, path == "-" ? "stdin" : path);
+    if (!result) {
+        std::cerr << result.error() << "\n";
+        return 1;
+    }
+    return 0;
 }
 
 } // namespace
@@ -58,6 +92,9 @@ int main(int argc, char** argv)
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         try {
+            if (arg.starts_with("--js=")) {
+                return runScript(arg.substr(5));
+            }
             if (arg == "-h" || arg == "--help") {
                 printUsage(std::cout);
                 return 0;
