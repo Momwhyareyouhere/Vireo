@@ -284,6 +284,54 @@ void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType
     notify();
 }
 
+// Vireo's own drawing in "UI units": on a high-DPI screen every unit is
+// `scale` device pixels, so the tabs and toolbar keep their size and stay sharp.
+class UiCanvas {
+public:
+    UiCanvas(talon::gfx::Canvas& canvas, const float& scale) : m_canvas(canvas), m_scale(scale) {}
+    talon::gfx::Canvas& device() { return m_canvas; }
+    float scale() const { return m_scale; }
+    int width() const { return static_cast<int>(static_cast<float>(m_canvas.width()) / m_scale); }
+    int height() const { return static_cast<int>(static_cast<float>(m_canvas.height()) / m_scale); }
+    void fillRect(float x, float y, float w, float h, Color c) { m_canvas.fillRect(x * m_scale, y * m_scale, w * m_scale, h * m_scale, c); }
+    void drawLine(float x0, float y0, float x1, float y1, float thickness, Color c)
+    {
+        m_canvas.drawLine(x0 * m_scale, y0 * m_scale, x1 * m_scale, y1 * m_scale, thickness * m_scale, c);
+    }
+    void fillCircle(float cx, float cy, float r, Color c) { m_canvas.fillCircle(cx * m_scale, cy * m_scale, r * m_scale, c); }
+    void strokeCircle(float cx, float cy, float r, float thickness, Color c)
+    {
+        m_canvas.strokeCircle(cx * m_scale, cy * m_scale, r * m_scale, thickness * m_scale, c);
+    }
+    void setClip(int x, int y, int w, int h)
+    {
+        auto d = [&](int v) { return static_cast<int>(std::lround(static_cast<float>(v) * m_scale)); };
+        m_canvas.setClip(d(x), d(y), d(x + w) - d(x), d(y + h) - d(y));
+    }
+    void resetClip() { m_canvas.resetClip(); }
+
+private:
+    talon::gfx::Canvas& m_canvas;
+    const float& m_scale;
+};
+
+// A font for Vireo's own text: measured in UI units, drawn at device size.
+class UiFont {
+public:
+    UiFont(const talon::layout::Font& device, float scale) : m_device(device), m_scale(scale) {}
+    float measure(std::string_view text) const { return m_device.measure(text) / m_scale; }
+    float ascent() const { return m_device.ascent() / m_scale; }
+    float descent() const { return m_device.descent() / m_scale; }
+    void draw(UiCanvas& canvas, std::string_view text, float x, float baseline, Color color) const
+    {
+        m_device.draw(canvas.device(), text, x * m_scale, baseline * m_scale, color);
+    }
+
+private:
+    const talon::layout::Font& m_device;
+    float m_scale;
+};
+
 struct Tab {
     // The page's fonts are declared first so they outlive the page.
     std::unique_ptr<talon::layout::FontProvider> pageFonts;
@@ -291,6 +339,7 @@ struct Tab {
     std::vector<talon::net::URL> history;
     int historyIndex = -1;
     float scrollY = 0;
+    float zoom = 1;
     std::shared_ptr<LoadJob> job;
     std::jthread jobThread;
     std::string status;
@@ -341,7 +390,7 @@ public:
             std::cerr << "vireo: cannot start SDL: " << SDL_GetError() << "\n";
             return false;
         }
-        m_window = SDL_CreateWindow("Vireo", m_config.windowWidth, m_config.windowHeight, SDL_WINDOW_RESIZABLE);
+        m_window = SDL_CreateWindow("Vireo", m_config.windowWidth, m_config.windowHeight, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
         if (!m_window) {
             std::cerr << "vireo: cannot open a window: " << SDL_GetError() << "\n";
             return false;
@@ -360,10 +409,25 @@ public:
         if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))
             m_cookies.deserialize(readFile(cookiesPath()));
 
+        updateScale();
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(m_window, &w, &h);
         resize(w, h);
         return true;
+    }
+
+    // How many device pixels a UI unit is: the screen's scale (a high-DPI
+    // screen says 2, or 1.5 with fractional scaling), or `scale` from the config.
+    void updateScale()
+    {
+        float density = SDL_GetWindowPixelDensity(m_window);
+        if (density <= 0)
+            density = 1;
+        float scale = m_config.scale > 0 ? m_config.scale : SDL_GetWindowDisplayScale(m_window);
+        if (scale <= 0)
+            scale = density;
+        m_scale = std::clamp(scale, 0.5f, 4.f);
+        m_mouseFactor = density / m_scale;
     }
 
     void openInitial(const std::vector<std::string>& inputs)
@@ -483,7 +547,7 @@ private:
         closeSelect();
         setFocus(Focus::Page);
         if (tab().page)
-            tab().page->setViewport(viewport());
+            fit(tab());
         m_findDirty = true;
         m_hoverLink.clear();
         updateTitle();
@@ -504,10 +568,51 @@ private:
 
     // --- Navigation ---------------------------------------------------------
 
+    // Lays the tab's page out for the window size, its zoom and the screen.
+    void fit(Tab& t)
+    {
+        if (t.page)
+            t.page->setZoom(t.zoom, m_scale, viewport());
+    }
+
+    static constexpr float kZoomLevels[] = { 0.3f, 0.5f, 0.67f, 0.75f, 0.8f, 0.9f, 1.f, 1.1f, 1.25f, 1.5f, 1.75f, 2.f, 2.5f, 3.f, 4.f };
+
+    // steps: +1 / -1 to the next level, 0 back to 100%
+    void zoomBy(int steps)
+    {
+        Tab& t = tab();
+        float zoom = 1;
+        if (steps > 0) {
+            zoom = kZoomLevels[std::size(kZoomLevels) - 1];
+            for (float level : kZoomLevels) {
+                if (level > t.zoom + 0.001f) {
+                    zoom = level;
+                    break;
+                }
+            }
+        } else if (steps < 0) {
+            zoom = kZoomLevels[0];
+            for (float level : kZoomLevels) {
+                if (level < t.zoom - 0.001f)
+                    zoom = level;
+            }
+        }
+        if (zoom == t.zoom)
+            return;
+        // Keep the same part of the page in view.
+        float fraction = t.page && t.page->contentHeight() > 0 ? t.scrollY / t.page->contentHeight() : 0;
+        t.zoom = zoom;
+        fit(t);
+        if (t.page)
+            scrollTo(fraction * t.page->contentHeight());
+        m_findDirty = true;
+        m_dirty = true;
+    }
+
     talon::layout::Viewport viewport() const
     {
-        int pageHeight = m_canvas.height() - kChromeHeight - (m_findOpen ? kFindBarHeight : 0);
-        return { static_cast<float>(m_canvas.width()), static_cast<float>(std::max(1, pageHeight)) };
+        int pageHeight = m_ui.height() - kChromeHeight - (m_findOpen ? kFindBarHeight : 0);
+        return { static_cast<float>(m_ui.width()), static_cast<float>(std::max(1, pageHeight)) };
     }
 
     std::unique_ptr<talon::Page> startPage(const talon::net::URL& url)
@@ -559,6 +664,8 @@ private:
         job->url = url;
         job->historyTarget = historyTarget;
         talon::layout::Viewport size = viewport();
+        size.width /= t.zoom; // the page is laid out in CSS px
+        size.height /= t.zoom;
         Uint32 eventType = m_loadEvent;
         talon::net::CookieJar* cookies = m_config.cookies ? &m_cookies : nullptr;
         t.jobThread = std::jthread([job, size, eventType, cookies](std::stop_token stop) { runLoadJob(*job, size, eventType, cookies, stop); });
@@ -658,7 +765,7 @@ private:
         // The old page uses the old fonts, so it goes first.
         t.page = std::move(page);
         t.pageFonts = std::move(fonts);
-        t.page->setViewport(viewport());
+        fit(t);
         if (historyTarget < 0) {
             t.history.resize(static_cast<size_t>(t.historyIndex + 1));
             t.history.push_back(t.page->url());
@@ -894,7 +1001,7 @@ private:
         setFocus(Focus::Find);
         if (!wasOpen) {
             if (tab().page)
-                tab().page->setViewport(viewport()); // the page area got shorter
+                fit(tab()); // the page area got shorter
             m_findDirty = true;
         }
         m_dirty = true;
@@ -909,7 +1016,7 @@ private:
         m_matchIndex = -1;
         setFocus(Focus::Page);
         if (tab().page)
-            tab().page->setViewport(viewport());
+            fit(tab());
         m_dirty = true;
     }
 
@@ -971,6 +1078,13 @@ private:
         switch (event.type) {
         case SDL_EVENT_QUIT:
             return false;
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED: {
+            updateScale();
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(m_window, &w, &h);
+            resize(w, h);
+            break;
+        }
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             resize(event.window.data1, event.window.data2);
             break;
@@ -980,14 +1094,17 @@ private:
         case SDL_EVENT_MOUSE_WHEEL: {
             closeSelect();
             float y = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y;
-            scrollBy(-y * m_config.scrollStep);
+            if (SDL_GetModState() & SDL_KMOD_CTRL)
+                zoomBy(y > 0 ? 1 : y < 0 ? -1 : 0);
+            else
+                scrollBy(-y * m_config.scrollStep);
             break;
         }
         case SDL_EVENT_MOUSE_MOTION:
-            mouseMoved(event.motion.x, event.motion.y);
+            mouseMoved(event.motion.x * m_mouseFactor, event.motion.y * m_mouseFactor);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            return mousePressed(event.button.button, event.button.x, event.button.y, event.button.clicks);
+            return mousePressed(event.button.button, event.button.x * m_mouseFactor, event.button.y * m_mouseFactor, event.button.clicks);
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (event.button.button == SDL_BUTTON_LEFT)
                 m_selecting = false;
@@ -1050,6 +1167,18 @@ private:
         }
         if ((ctrl && key == SDLK_L) || key == SDLK_F6) {
             focusAddress();
+            return true;
+        }
+        if (ctrl && (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS)) {
+            zoomBy(1);
+            return true;
+        }
+        if (ctrl && (key == SDLK_MINUS || key == SDLK_KP_MINUS)) {
+            zoomBy(-1);
+            return true;
+        }
+        if (ctrl && (key == SDLK_0 || key == SDLK_KP_0)) {
+            zoomBy(0);
             return true;
         }
         if (ctrl && key == SDLK_F) {
@@ -1195,7 +1324,7 @@ private:
     }
 
     float pageTop() const { return static_cast<float>(kChromeHeight); }
-    float pageBottom() const { return static_cast<float>(m_canvas.height() - (m_findOpen ? kFindBarHeight : 0)); }
+    float pageBottom() const { return static_cast<float>(m_ui.height() - (m_findOpen ? kFindBarHeight : 0)); }
 
     std::optional<talon::net::URL> linkAt(float x, float y) const
     {
@@ -1356,7 +1485,7 @@ private:
         m_canvas.resize(width, height);
         for (auto& t : m_tabs) {
             if (t->page)
-                t->page->setViewport(viewport());
+                fit(*t);
         }
         if (!m_tabs.empty())
             scrollTo(tab().scrollY);
@@ -1364,10 +1493,10 @@ private:
         m_dirty = true;
     }
 
-    const talon::layout::Font& uiFont(float size) const { return m_fonts->font({ "sans-serif", size, 400, false }); }
+    UiFont uiFont(float size) const { return { m_fonts->font({ "sans-serif", size * m_scale, 400, false }), m_scale }; }
 
     // Draws `text`, cut to `width` with "..." when it doesn't fit.
-    void drawText(std::string_view text, float x, float baseline, float width, Color color, const talon::layout::Font& font)
+    void drawText(std::string_view text, float x, float baseline, float width, Color color, const UiFont& font)
     {
         std::string shown(text);
         if (font.measure(shown) > width) {
@@ -1380,13 +1509,13 @@ private:
             }
             shown += "...";
         }
-        font.draw(m_canvas, shown, x, baseline, color);
+        font.draw(m_ui, shown, x, baseline, color);
     }
 
     void render()
     {
         m_dirty = false;
-        int width = m_canvas.width();
+        int width = m_ui.width();
         Tab& t = tab();
         if (m_findDirty)
             updateMatches(false);
@@ -1394,28 +1523,28 @@ private:
         // Page
         int top = kChromeHeight;
         int bottom = static_cast<int>(pageBottom());
-        m_canvas.setClip(0, top, width, bottom - top);
+        m_ui.setClip(0, top, width, bottom - top);
         Color background = t.page ? t.page->displayList().background : Color { 255, 255, 255, 255 };
-        m_canvas.fillRect(0, static_cast<float>(top), static_cast<float>(width), static_cast<float>(bottom - top), background);
+        m_ui.fillRect(0, static_cast<float>(top), static_cast<float>(width), static_cast<float>(bottom - top), background);
         if (t.page) {
-            talon::paint::rasterize(t.page->displayList(), m_canvas, 0, static_cast<float>(top) - t.scrollY, static_cast<float>(top));
+            talon::paint::rasterize(t.page->displayList(), m_canvas, 0, (static_cast<float>(top) - t.scrollY) * m_scale, static_cast<float>(top) * m_scale);
             drawMatches();
             for (const auto& r : t.page->selectionRects()) {
                 float ry = r.rect.y + pageTop() - (r.fixed ? 0 : t.scrollY);
-                m_canvas.fillRect(r.rect.x, ry, r.rect.width, r.rect.height, m_theme.pageSelection);
+                m_ui.fillRect(r.rect.x, ry, r.rect.width, r.rect.height, m_theme.pageSelection);
             }
         }
         drawScrollbar();
         drawStatus();
         if (m_selectOpen)
             drawSelect();
-        m_canvas.resetClip();
+        m_ui.resetClip();
         drawTabStrip();
         drawToolbar();
         if (m_findOpen)
             drawFindBar();
 
-        SDL_UpdateTexture(m_texture, nullptr, m_canvas.pixels(), width * 4);
+        SDL_UpdateTexture(m_texture, nullptr, m_canvas.pixels(), m_canvas.width() * 4);
         SDL_RenderClear(m_renderer);
         SDL_RenderTexture(m_renderer, m_texture, nullptr, nullptr);
         SDL_RenderPresent(m_renderer);
@@ -1427,25 +1556,25 @@ private:
             const auto& m = m_matches[i];
             float y = m.rect.y + pageTop() - (m.fixed ? 0 : tab().scrollY);
             Color color = static_cast<int>(i) == m_matchIndex ? m_theme.findCurrent : m_theme.findMatch;
-            m_canvas.fillRect(m.rect.x - 1, y, m.rect.width + 2, m.rect.height, color);
+            m_ui.fillRect(m.rect.x - 1, y, m.rect.width + 2, m.rect.height, color);
         }
     }
 
     void drawSelect()
     {
         const Rect& r = m_select.rect;
-        m_canvas.fillRect(r.x, r.y, r.w, r.h, m_theme.border);
-        m_canvas.fillRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, m_theme.field);
+        m_ui.fillRect(r.x, r.y, r.w, r.h, m_theme.border);
+        m_ui.fillRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, m_theme.field);
         const auto& font = uiFont(13);
         int selected = tab().page ? tab().page->selectedIndex(*m_select.element) : -1;
         for (size_t i = 0; i < m_select.options.size(); ++i) {
             float y = r.y + 1 + kOptionHeight * static_cast<float>(i);
             bool hovered = static_cast<int>(i) == m_select.hover;
             if (hovered)
-                m_canvas.fillRect(r.x + 1, y, r.w - 2, kOptionHeight, m_theme.focus);
+                m_ui.fillRect(r.x + 1, y, r.w - 2, kOptionHeight, m_theme.focus);
             Color color = hovered ? Color { 255, 255, 255, 255 } : m_theme.text;
             if (static_cast<int>(i) == selected && !hovered)
-                m_canvas.fillRect(r.x + 1, y, 3, kOptionHeight, m_theme.focus);
+                m_ui.fillRect(r.x + 1, y, 3, kOptionHeight, m_theme.focus);
             drawText(m_select.options[i], r.x + 10, y + 17, r.w - 16, color, font);
         }
     }
@@ -1459,7 +1588,7 @@ private:
         float viewHeight = viewport().height;
         float thumb = std::max(30.f, viewHeight * viewHeight / t.page->contentHeight());
         float y = pageTop() + (viewHeight - thumb) * (t.scrollY / max);
-        m_canvas.fillRect(static_cast<float>(m_canvas.width()) - 9, y + 2, 6, thumb - 4, { 0, 0, 0, 90 });
+        m_ui.fillRect(static_cast<float>(m_ui.width()) - 9, y + 2, 6, thumb - 4, { 0, 0, 0, 90 });
     }
 
     void drawStatus()
@@ -1468,17 +1597,17 @@ private:
         if (text.empty())
             return;
         const auto& font = uiFont(12);
-        float width = std::min(font.measure(text) + 16, static_cast<float>(m_canvas.width()) * 0.7f);
+        float width = std::min(font.measure(text) + 16, static_cast<float>(m_ui.width()) * 0.7f);
         float y = pageBottom() - 24;
-        m_canvas.fillRect(0, y, width + 1, 24, m_theme.border);
-        m_canvas.fillRect(0, y + 1, width, 23, m_theme.toolbar);
+        m_ui.fillRect(0, y, width + 1, 24, m_theme.border);
+        m_ui.fillRect(0, y + 1, width, 23, m_theme.toolbar);
         drawText(text, 8, y + 16, width - 12, m_theme.text, font);
     }
 
     void drawTabStrip()
     {
-        auto width = static_cast<float>(m_canvas.width());
-        m_canvas.fillRect(0, 0, width, kTabStripHeight, m_theme.tabStrip);
+        auto width = static_cast<float>(m_ui.width());
+        m_ui.fillRect(0, 0, width, kTabStripHeight, m_theme.tabStrip);
 
         float available = width - 8 - 40;
         float tabWidth = std::min(kMaxTabWidth, available / static_cast<float>(m_tabs.size()));
@@ -1489,7 +1618,7 @@ private:
             const Tab& t = *m_tabs[i];
             Rect r { 8 + tabWidth * static_cast<float>(i), 5, tabWidth - 2, kTabStripHeight - 5 };
             bool active = i == m_active;
-            m_canvas.fillRect(r.x, r.y, r.w, r.h, active ? m_theme.toolbar : m_theme.tab);
+            m_ui.fillRect(r.x, r.y, r.w, r.h, active ? m_theme.toolbar : m_theme.tab);
             Rect close { r.x + r.w - 24, r.y + 5, 18, 18 };
             float textX = r.x + 10;
             if (t.loading()) {
@@ -1497,18 +1626,18 @@ private:
                 float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(SDL_GetTicks()) / 150.f);
                 Color dot = m_theme.focus;
                 dot.a = static_cast<uint8_t>(120 + 135 * pulse);
-                m_canvas.fillCircle(r.x + 14, r.y + 14, 4, dot);
+                m_ui.fillCircle(r.x + 14, r.y + 14, 4, dot);
                 textX = r.x + 24;
             }
             bool showClose = r.w > 60;
             float textEnd = showClose ? close.x - 4 : r.x + r.w - 6;
-            m_canvas.setClip(static_cast<int>(r.x), 0, static_cast<int>(r.w), kTabStripHeight);
+            m_ui.setClip(static_cast<int>(r.x), 0, static_cast<int>(r.w), kTabStripHeight);
             drawText(tabTitle(t), textX, r.y + 19, textEnd - textX, active ? m_theme.text : m_theme.mutedText, font);
-            m_canvas.resetClip();
+            m_ui.resetClip();
             if (showClose) {
                 float cx = close.x + 9, cy = close.y + 9;
-                m_canvas.drawLine(cx - 4, cy - 4, cx + 4, cy + 4, 1.5f, m_theme.mutedText);
-                m_canvas.drawLine(cx - 4, cy + 4, cx + 4, cy - 4, 1.5f, m_theme.mutedText);
+                m_ui.drawLine(cx - 4, cy - 4, cx + 4, cy + 4, 1.5f, m_theme.mutedText);
+                m_ui.drawLine(cx - 4, cy + 4, cx + 4, cy - 4, 1.5f, m_theme.mutedText);
             }
             m_tabRects.push_back(r);
             m_closeRects.push_back(showClose ? close : Rect {});
@@ -1516,17 +1645,17 @@ private:
         float plusX = 8 + tabWidth * static_cast<float>(m_tabs.size()) + 6;
         m_newTabButton = { plusX, 6, 24, 24 };
         float cx = plusX + 12, cy = 18;
-        m_canvas.drawLine(cx - 6, cy, cx + 6, cy, 2, m_theme.icon);
-        m_canvas.drawLine(cx, cy - 6, cx, cy + 6, 2, m_theme.icon);
+        m_ui.drawLine(cx - 6, cy, cx + 6, cy, 2, m_theme.icon);
+        m_ui.drawLine(cx, cy - 6, cx, cy + 6, 2, m_theme.icon);
     }
 
     void drawToolbar()
     {
-        auto width = static_cast<float>(m_canvas.width());
+        auto width = static_cast<float>(m_ui.width());
         auto top = static_cast<float>(kTabStripHeight);
         const Tab& t = tab();
-        m_canvas.fillRect(0, top, width, kToolbarHeight - 1, m_theme.toolbar);
-        m_canvas.fillRect(0, top + kToolbarHeight - 1, width, 1, m_theme.border);
+        m_ui.fillRect(0, top, width, kToolbarHeight - 1, m_theme.toolbar);
+        m_ui.fillRect(0, top + kToolbarHeight - 1, width, 1, m_theme.border);
 
         m_backButton = { 8, top + 8, 28, 28 };
         m_forwardButton = { 40, top + 8, 28, 28 };
@@ -1537,21 +1666,21 @@ private:
         auto chevron = [&](const Rect& b, float direction, bool enabled) {
             float cx = b.x + b.w / 2, cy = b.y + b.h / 2;
             Color c = enabled ? m_theme.icon : m_theme.iconDisabled;
-            m_canvas.drawLine(cx + 3 * direction, cy - 7, cx - 4 * direction, cy, 2, c);
-            m_canvas.drawLine(cx - 4 * direction, cy, cx + 3 * direction, cy + 7, 2, c);
+            m_ui.drawLine(cx + 3 * direction, cy - 7, cx - 4 * direction, cy, 2, c);
+            m_ui.drawLine(cx - 4 * direction, cy, cx + 3 * direction, cy + 7, 2, c);
         };
         chevron(m_backButton, 1, canBack);
         chevron(m_forwardButton, -1, canForward);
 
         float cx = m_reloadButton.x + 14, cy = m_reloadButton.y + 14;
         if (t.loading()) {
-            m_canvas.drawLine(cx - 6, cy - 6, cx + 6, cy + 6, 2, m_theme.icon);
-            m_canvas.drawLine(cx - 6, cy + 6, cx + 6, cy - 6, 2, m_theme.icon);
+            m_ui.drawLine(cx - 6, cy - 6, cx + 6, cy + 6, 2, m_theme.icon);
+            m_ui.drawLine(cx - 6, cy + 6, cx + 6, cy - 6, 2, m_theme.icon);
         } else {
-            m_canvas.strokeCircle(cx, cy, 7, 2, m_theme.icon);
-            m_canvas.fillRect(cx + 1, cy - 10, 9, 8, m_theme.toolbar);
-            m_canvas.drawLine(cx + 1, cy - 7, cx + 6, cy - 10, 2, m_theme.icon);
-            m_canvas.drawLine(cx + 1, cy - 7, cx + 5, cy - 2, 2, m_theme.icon);
+            m_ui.strokeCircle(cx, cy, 7, 2, m_theme.icon);
+            m_ui.fillRect(cx + 1, cy - 10, 9, 8, m_theme.toolbar);
+            m_ui.drawLine(cx + 1, cy - 7, cx + 6, cy - 10, 2, m_theme.icon);
+            m_ui.drawLine(cx + 1, cy - 7, cx + 5, cy - 2, 2, m_theme.icon);
         }
 
         m_addressField = { 108, top + 7, width - 116, kFieldHeight };
@@ -1559,21 +1688,29 @@ private:
         TextField shown;
         shown.text = displayUrl();
         drawField(m_addressField, editing ? m_address : shown, editing, "Search or enter address");
+        if (std::abs(t.zoom - 1) > 0.001f) {
+            const auto& font = uiFont(12);
+            std::string label = std::to_string(static_cast<int>(std::lround(t.zoom * 100))) + "%";
+            float w = font.measure(label) + 12;
+            float lx = m_addressField.x + m_addressField.w - w - 4, ly = m_addressField.y + 5;
+            m_ui.fillRect(lx, ly, w, m_addressField.h - 10, m_theme.tab);
+            font.draw(m_ui, label, lx + 6, ly + 14, m_theme.mutedText);
+        }
 
         if (t.loading()) {
             constexpr float kBar = 180;
             float travel = width + kBar;
             float x = std::fmod(static_cast<float>(SDL_GetTicks()) * 0.6f, travel) - kBar;
-            m_canvas.fillRect(x, top + kToolbarHeight - 3, kBar, 3, m_theme.focus);
+            m_ui.fillRect(x, top + kToolbarHeight - 3, kBar, 3, m_theme.focus);
         }
     }
 
     void drawField(const Rect& f, const TextField& field, bool focused, std::string_view placeholder)
     {
         Color border = focused ? m_theme.focus : m_theme.fieldBorder;
-        m_canvas.fillRect(f.x, f.y, f.w, f.h, border);
+        m_ui.fillRect(f.x, f.y, f.w, f.h, border);
         float inset = focused ? 2.f : 1.f;
-        m_canvas.fillRect(f.x + inset, f.y + inset, f.w - inset * 2, f.h - inset * 2, m_theme.field);
+        m_ui.fillRect(f.x + inset, f.y + inset, f.w - inset * 2, f.h - inset * 2, m_theme.field);
 
         const auto& font = uiFont(14);
         bool showPlaceholder = field.text.empty() && !focused;
@@ -1584,24 +1721,24 @@ private:
         float shift = std::max(0.f, caretX - available + 2); // keep the caret visible
         float baseline = f.y + f.h / 2 + 5;
 
-        m_canvas.setClip(static_cast<int>(f.x) + 2, static_cast<int>(f.y) + 2, static_cast<int>(f.w) - 4, static_cast<int>(f.h) - 4);
+        m_ui.setClip(static_cast<int>(f.x) + 2, static_cast<int>(f.y) + 2, static_cast<int>(f.w) - 4, static_cast<int>(f.h) - 4);
         if (focused && field.selectAll && !field.text.empty())
-            m_canvas.fillRect(textX - shift, f.y + 5, font.measure(field.text), f.h - 10, m_theme.selection);
-        font.draw(m_canvas, text, textX - shift, baseline, showPlaceholder ? m_theme.mutedText : m_theme.text);
+            m_ui.fillRect(textX - shift, f.y + 5, font.measure(field.text), f.h - 10, m_theme.selection);
+        font.draw(m_ui, text, textX - shift, baseline, showPlaceholder ? m_theme.mutedText : m_theme.text);
         if (focused && !field.selectAll)
-            m_canvas.fillRect(textX - shift + caretX, f.y + 6, 1.5f, f.h - 12, m_theme.text);
-        m_canvas.resetClip();
+            m_ui.fillRect(textX - shift + caretX, f.y + 6, 1.5f, f.h - 12, m_theme.text);
+        m_ui.resetClip();
     }
 
     void drawFindBar()
     {
-        auto width = static_cast<float>(m_canvas.width());
+        auto width = static_cast<float>(m_ui.width());
         float top = pageBottom();
-        m_canvas.fillRect(0, top, width, 1, m_theme.border);
-        m_canvas.fillRect(0, top + 1, width, kFindBarHeight - 1, m_theme.toolbar);
+        m_ui.fillRect(0, top, width, 1, m_theme.border);
+        m_ui.fillRect(0, top + 1, width, kFindBarHeight - 1, m_theme.toolbar);
 
         const auto& font = uiFont(13);
-        font.draw(m_canvas, "Find", 12, top + 24, m_theme.text);
+        font.draw(m_ui, "Find", 12, top + 24, m_theme.text);
         m_findField = { 50, top + 5, std::min(320.f, width - 260), kFieldHeight - 2 };
         drawField(m_findField, m_find, m_focus == Focus::Find, "Find in page");
 
@@ -1610,23 +1747,23 @@ private:
         if (!m_find.text.empty())
             count = m_matches.empty() ? "No matches" : std::to_string(m_matchIndex + 1) + " of " + std::to_string(m_matches.size());
         Color countColor = m_matches.empty() && !m_find.text.empty() ? Color { 200, 60, 50, 255 } : m_theme.mutedText;
-        font.draw(m_canvas, count, x, top + 24, countColor);
+        font.draw(m_ui, count, x, top + 24, countColor);
         x += std::max(90.f, font.measure(count) + 12);
 
         m_findPrevButton = { x, top + 7, 24, 24 };
         m_findNextButton = { x + 28, top + 7, 24, 24 };
         auto arrow = [&](const Rect& b, float direction) {
             float cx = b.x + 12, cy = b.y + 12;
-            m_canvas.drawLine(cx - 6, cy + 3 * direction, cx, cy - 3 * direction, 2, m_theme.icon);
-            m_canvas.drawLine(cx, cy - 3 * direction, cx + 6, cy + 3 * direction, 2, m_theme.icon);
+            m_ui.drawLine(cx - 6, cy + 3 * direction, cx, cy - 3 * direction, 2, m_theme.icon);
+            m_ui.drawLine(cx, cy - 3 * direction, cx + 6, cy + 3 * direction, 2, m_theme.icon);
         };
         arrow(m_findPrevButton, 1);
         arrow(m_findNextButton, -1);
 
         m_findCloseButton = { width - 34, top + 7, 24, 24 };
         float cx = m_findCloseButton.x + 12, cy = m_findCloseButton.y + 12;
-        m_canvas.drawLine(cx - 5, cy - 5, cx + 5, cy + 5, 1.5f, m_theme.icon);
-        m_canvas.drawLine(cx - 5, cy + 5, cx + 5, cy - 5, 1.5f, m_theme.icon);
+        m_ui.drawLine(cx - 5, cy - 5, cx + 5, cy + 5, 1.5f, m_theme.icon);
+        m_ui.drawLine(cx - 5, cy + 5, cx + 5, cy - 5, 1.5f, m_theme.icon);
     }
 
     // --- Snapshots for testing ---------------------------------------------
@@ -1634,7 +1771,8 @@ private:
     // tab has loaded; VIREO_SNAPSHOT_FIND=words opens the find bar first, and
     // VIREO_SNAPSHOT_TYPE=text types into the first text field;
     // VIREO_SNAPSHOT_DRAG=x1,y1,x2,y2 drags out a text selection, and
-    // VIREO_SNAPSHOT_COPY=file saves the selected text.
+    // VIREO_SNAPSHOT_COPY=file saves the selected text; VIREO_SNAPSHOT_ZOOM=n
+    // zooms n steps in (or out, if negative).
 
     bool snapshotReady()
     {
@@ -1656,6 +1794,11 @@ private:
             m_find.set(find);
             m_find.selectAll = false;
             updateMatches(true);
+        }
+        if (const char* zoom = std::getenv("VIREO_SNAPSHOT_ZOOM"); zoom && !m_snapshotZoomDone) {
+            m_snapshotZoomDone = true; // zoom steps: "2" = two steps in, "-1" = one out
+            for (int steps = std::atoi(zoom), i = 0; i < std::abs(steps); ++i)
+                zoomBy(steps > 0 ? 1 : -1);
         }
         if (const char* drag = std::getenv("VIREO_SNAPSHOT_DRAG"); drag && !m_snapshotDragDone) {
             // "x1,y1,x2,y2" in window pixels: press, move and release the mouse
@@ -1690,7 +1833,10 @@ private:
     SDL_Cursor* m_textCursor = nullptr;
 
     std::unique_ptr<talon::layout::FontProvider> m_fonts; // the window's own text and built-in pages
-    talon::gfx::Canvas m_canvas;
+    talon::gfx::Canvas m_canvas; // device pixels
+    float m_scale = 1;           // device pixels per UI unit
+    float m_mouseFactor = 1;     // UI units per SDL window coordinate
+    UiCanvas m_ui { m_canvas, m_scale };
     bool m_dirty = true;
     Uint32 m_loadEvent = 0;
 
@@ -1710,6 +1856,7 @@ private:
     int m_matchIndex = -1;
     bool m_snapshotFindDone = false;
     bool m_snapshotDragDone = false;
+    bool m_snapshotZoomDone = false;
     bool m_snapshotTypeDone = false;
 
     std::string m_hoverLink;

@@ -33,6 +33,9 @@ public:
     // The byte offset in `utf8` of the character boundary nearest to `x`
     // px from the start (for placing a caret or selecting text).
     virtual size_t offsetAt(std::string_view utf8, float x) const;
+    // The same font at another size (for zoom), or nullptr if it can't be.
+    virtual const Font* withSize(float /*size*/) const { return nullptr; }
+
     // How far from the start the boundary at byte `offset` is, px.
     virtual float xAt(std::string_view utf8, size_t offset) const { return measure(utf8.substr(0, offset)); }
 };

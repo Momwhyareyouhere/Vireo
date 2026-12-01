@@ -611,10 +611,14 @@ void Page::repaint()
 {
     if (m_layout)
         m_displayList = paint::buildDisplayList(*m_layout, m_fonts, m_images.get(), m_forms.get());
+    updateScaledList();
 }
 
 bool Page::hover(float x, float y, float scrollY)
 {
+    x /= m_zoom;
+    y /= m_zoom;
+    scrollY /= m_zoom;
     if (!m_resolver || !m_styled || !m_resolver->hasHoverRules())
         return false;
     std::vector<const dom::Element*> chain;
@@ -679,6 +683,9 @@ const dom::Node* Page::hitNode(float x, float y, float scrollY) const
 
 bool Page::isTextControlAt(float x, float y, float scrollY) const
 {
+    x /= m_zoom;
+    y /= m_zoom;
+    scrollY /= m_zoom;
     for (const dom::Node* n = hitNode(x, y, scrollY); n; n = n->parent()) {
         if (n->isElement() && isControl(static_cast<const dom::Element&>(*n)))
             return takesText(static_cast<const dom::Element&>(*n));
@@ -686,7 +693,7 @@ bool Page::isTextControlAt(float x, float y, float scrollY) const
     return false;
 }
 
-std::optional<layout::Rect> Page::elementRect(const dom::Element& element) const
+std::optional<layout::Rect> Page::cssElementRect(const dom::Element& element) const
 {
     std::optional<layout::Rect> found;
     auto walk = [&](auto& self, const layout::LayoutBox& box) -> void {
@@ -744,6 +751,9 @@ std::optional<layout::Rect> Page::elementRect(const dom::Element& element) const
 
 Page::Interaction Page::click(float x, float y, float scrollY)
 {
+    x /= m_zoom;
+    y /= m_zoom;
+    scrollY /= m_zoom;
     if (!m_forms)
         return {};
     for (const dom::Node* n = hitNode(x, y, scrollY); n; n = n->parent()) {
@@ -1141,7 +1151,7 @@ std::optional<net::Request> Page::submitForm(const dom::Element& form, const dom
     return request;
 }
 
-std::optional<float> Page::anchorPosition(std::string_view fragment) const
+std::optional<float> Page::cssAnchorPosition(std::string_view fragment) const
 {
     if (!m_layout || fragment.empty())
         return std::nullopt;
@@ -1422,6 +1432,7 @@ void Page::relayout()
     if (!m_styled) {
         m_layout.reset();
         m_displayList = {};
+        m_scaledList = {};
         return;
     }
     auto start = Clock::now();
@@ -1430,15 +1441,42 @@ void Page::relayout()
 
     start = Clock::now();
     m_displayList = paint::buildDisplayList(*m_layout, m_fonts, m_images.get(), m_forms.get());
+    updateScaledList();
     m_timings.paint = millisecondsSince(start);
 }
 
 void Page::setViewport(const layout::Viewport& viewport)
 {
-    if (viewport.width == m_viewport.width && viewport.height == m_viewport.height)
+    layout::Viewport scaled = viewport;
+    scaled.width = viewport.width / m_zoom;
+    scaled.height = viewport.height / m_zoom;
+    m_windowViewport = viewport;
+    if (scaled.width == m_viewport.width && scaled.height == m_viewport.height)
         return;
-    m_viewport = viewport;
+    m_viewport = scaled;
     relayout();
+}
+
+void Page::setZoom(float zoom, float deviceScale, const layout::Viewport& window)
+{
+    m_zoom = std::clamp(zoom, 0.25f, 5.f);
+    m_deviceScale = deviceScale;
+    m_windowViewport = window;
+    layout::Viewport scaled = window;
+    scaled.width = window.width / m_zoom;
+    scaled.height = window.height / m_zoom;
+    if (scaled.width != m_viewport.width || scaled.height != m_viewport.height || !m_layout) {
+        m_viewport = scaled;
+        relayout();
+    } else {
+        updateScaledList();
+    }
+}
+
+void Page::updateScaledList()
+{
+    float factor = m_zoom * m_deviceScale;
+    m_scaledList = factor == 1 ? paint::DisplayList {} : paint::scaleDisplayList(m_displayList, factor);
 }
 
 std::vector<Page::TextMatch> Page::findText(std::string_view query) const
@@ -1461,7 +1499,7 @@ std::vector<Page::TextMatch> Page::findText(std::string_view query) const
             float x = item.x + item.font->measure(std::string_view(item.text).substr(0, pos));
             float width = item.font->measure(std::string_view(item.text).substr(pos, needle.size()));
             float top = item.baseline - item.font->ascent();
-            matches.push_back({ { x, top, width, item.font->ascent() + item.font->descent() }, item.fixed });
+            matches.push_back({ { x * m_zoom, top * m_zoom, width * m_zoom, (item.font->ascent() + item.font->descent()) * m_zoom }, item.fixed });
         }
     }
     std::stable_sort(matches.begin(), matches.end(), [](const TextMatch& a, const TextMatch& b) {
@@ -1486,6 +1524,9 @@ bool isWordByte(char c)
 
 std::optional<Page::TextPosition> Page::textPositionAt(float x, float y, float scrollY) const
 {
+    x /= m_zoom;
+    y /= m_zoom;
+    scrollY /= m_zoom;
     // The nearest text: first by line (vertical distance), then horizontally.
     std::optional<TextPosition> best;
     float bestDy = 0, bestDx = 0;
@@ -1606,13 +1647,16 @@ std::vector<Page::TextMatch> Page::selectionRects() const
         float x0 = item.x + item.font->xAt(item.text, from), x1 = item.x + item.font->xAt(item.text, to);
         float top = item.baseline - item.font->ascent();
         if (x1 > x0)
-            rects.push_back({ { x0, top, x1 - x0, item.font->ascent() + item.font->descent() }, item.fixed });
+            rects.push_back({ { x0 * m_zoom, top * m_zoom, (x1 - x0) * m_zoom, (item.font->ascent() + item.font->descent()) * m_zoom }, item.fixed });
     }
     return rects;
 }
 
 std::optional<net::URL> Page::linkAt(float x, float y, float scrollY) const
 {
+    x /= m_zoom;
+    y /= m_zoom;
+    scrollY /= m_zoom;
     if (!m_layout)
         return std::nullopt;
     for (const dom::Node* node = hitTest(*m_layout, x, y, scrollY); node; node = node->parent()) {

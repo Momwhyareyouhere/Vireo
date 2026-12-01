@@ -51,6 +51,10 @@ scroll_step = 60
 # Reopen the tabs from last time when Vireo starts without a URL.
 restore_session = true
 
+# How big Vireo draws everything, for high-DPI screens: auto asks the system,
+# or a number such as 1.5 or 2.
+scale = auto
+
 # Let sites store cookies (needed to stay logged in). Long-lived cookies
 # are kept in ~/.local/share/vireo/cookies.
 cookies = true
@@ -108,6 +112,15 @@ Config parseConfig(std::string_view text)
             int step = static_cast<int>(config.scrollStep);
             integer(step, 1, 2000);
             config.scrollStep = static_cast<float>(step);
+        } else if (key == "scale") {
+            float n = 0;
+            auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), n);
+            if (value == "auto")
+                config.scale = 0;
+            else if (error != std::errc() || end != value.data() + value.size() || n < 0.5f || n > 4)
+                config.warnings.push_back("scale: expected auto or a number from 0.5 to 4");
+            else
+                config.scale = n;
         } else if (key == "restore_session" || key == "cookies") {
             bool& flag = key == "cookies" ? config.cookies : config.restoreSession;
             if (value == "true" || value == "yes" || value == "1")

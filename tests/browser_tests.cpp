@@ -55,6 +55,10 @@ int main()
     expectEqual("scroll step", config.scrollStep, 90.f);
     expect("restore_session off", !config.restoreSession);
     expectEqual("search", config.searchUrl, "https://s.example/?q=%s");
+    expectEqual("scale defaults to auto", config.scale, 0.f);
+    expectEqual("scale", vireo::parseConfig("scale = 1.5\n").scale, 1.5f);
+    expectEqual("scale auto", vireo::parseConfig("scale = auto\n").scale, 0.f);
+    expectEqual("bad scale", vireo::parseConfig("scale = 9\n").warnings.size(), size_t { 1 });
 
     auto bad = vireo::parseConfig("theme = purple\nwindow_width = huge\nsearch = https://no-slot.example/\ncolour = red\nnonsense\n");
     expectEqual("bad values are reported", bad.warnings.size(), 5u);

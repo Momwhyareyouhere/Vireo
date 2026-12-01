@@ -25,9 +25,12 @@ std::string colorString(std::optional<gfx::Color> c)
 std::string color(std::string_view css) { return colorString(paint::parseColor(css, { 1, 2, 3, 255 })); }
 
 // A fake font: every character is a solid block, half the font size wide.
+class BlockFonts;
+
 class BlockFont final : public layout::Font {
 public:
-    explicit BlockFont(float size) : m_size(size) {}
+    BlockFont(float size, BlockFonts& fonts) : m_size(size), m_fonts(fonts) {}
+    const layout::Font* withSize(float size) const override;
     float measure(std::string_view text) const override { return static_cast<float>(text.size()) * m_size / 2; }
     float ascent() const override { return m_size * 0.8f; }
     float descent() const override { return m_size * 0.2f; }
@@ -40,6 +43,7 @@ public:
 
 private:
     float m_size;
+    BlockFonts& m_fonts;
 };
 
 class BlockFonts final : public layout::FontProvider {
@@ -48,13 +52,15 @@ public:
     {
         auto& slot = m_fonts[d.size];
         if (!slot)
-            slot = std::make_unique<BlockFont>(d.size);
+            slot = std::make_unique<BlockFont>(d.size, *this);
         return *slot;
     }
 
 private:
     std::map<float, std::unique_ptr<BlockFont>> m_fonts;
 };
+
+const layout::Font* BlockFont::withSize(float size) const { return &m_fonts.font({ "", size, 400, false }); }
 
 std::unique_ptr<Page> pageFrom(const std::string& html, layout::FontProvider& fonts, const std::string& url = "https://test.example/dir/page.html")
 {
@@ -364,6 +370,27 @@ int main()
         expect("cleared", !page->hasSelection() && page->selectionRects().empty());
         page->setSelection(*start, *start);
         expect("an empty selection is no selection", !page->hasSelection());
+    }
+
+    // --- Zoom and device scale ---
+    {
+        auto page = pageFrom("<body style='margin:0'><div style='height:100px'></div><a href=/z>zoomed link</a>", fonts);
+        float height = page->contentHeight();
+        layout::Viewport window { 800, 600 };
+        page->setZoom(2, 1, window);
+        expectEqual("zoom doubles the page height", page->contentHeight(), height * 2);
+        expect("the link moved with the zoom", page->linkAt(10, 210, 0) && !page->linkAt(10, 105, 0));
+        expectEqual("zoomed display list", page->displayList().height, height * 2);
+        bool textBig = false;
+        for (const auto& item : page->displayList().items)
+            textBig = textBig || (item.kind == paint::DisplayItem::Kind::Text && item.font && item.font->size() == 32);
+        expect("text is drawn with a bigger font", textBig);
+        page->setZoom(2, 1.5f, window);
+        expectEqual("device scale only changes drawing", page->contentHeight(), height * 2);
+        expectEqual("drawing is 3x", page->displayList().height, height * 3);
+        page->setZoom(1, 1, window);
+        expectEqual("back to 100%", page->contentHeight(), height);
+        expect("display list unscaled", page->displayList().height == height);
     }
 
     // --- Page: links and anchors ---

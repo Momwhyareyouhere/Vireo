@@ -1038,6 +1038,42 @@ void drawShadow(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, flo
 
 } // namespace
 
+DisplayList scaleDisplayList(const DisplayList& list, float f)
+{
+    DisplayList out;
+    out.background = list.background;
+    out.width = list.width * f;
+    out.height = list.height * f;
+    for (StickyGroup g : list.sticky) {
+        g.top *= f;
+        g.normalTop *= f;
+        g.height *= f;
+        g.limitBottom *= f;
+        out.sticky.push_back(g);
+    }
+    out.items.reserve(list.items.size());
+    for (const DisplayItem& source : list.items) {
+        DisplayItem item = source;
+        item.scaled.reset(); // caches are for the old size
+        item.shadowMask.reset();
+        for (float* v : { &item.x, &item.y, &item.width, &item.height, &item.x2, &item.y2, &item.baseline, &item.clipX, &item.clipY,
+                          &item.clipWidth, &item.clipHeight, &item.innerX, &item.innerY, &item.innerWidth, &item.innerHeight, &item.blur,
+                          &item.maskX, &item.maskY, &item.maskWidth, &item.maskHeight, &item.letterSpacing, &item.wordSpacing,
+                          &item.tileWidth, &item.tileHeight })
+            *v *= f;
+        for (float& r : item.radii)
+            r *= f;
+        for (float& r : item.innerRadii)
+            r *= f;
+        if (item.font) {
+            if (const layout::Font* bigger = item.font->withSize(item.font->size() * f))
+                item.font = bigger;
+        }
+        out.items.push_back(std::move(item));
+    }
+    return out;
+}
+
 void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, float pageOffsetY, std::optional<float> fixedOffsetY)
 {
     struct Clip {

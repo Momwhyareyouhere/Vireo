@@ -190,10 +190,13 @@ struct Shaped {
 // from fallback fonts that have them.
 class ShapedFont final : public Font {
 public:
-    ShapedFont(SystemFontProvider& provider, Face& primary, float size, int weight, bool italic)
-        : m_provider(provider), m_primary(primary), m_size(size), m_weight(weight), m_italic(italic), m_buffer(hb_buffer_create())
+    ShapedFont(SystemFontProvider& provider, Face& primary, const FontDescription& description)
+        : m_provider(provider), m_primary(primary), m_description(description), m_size(description.size), m_weight(description.weight),
+          m_italic(description.italic), m_buffer(hb_buffer_create())
     {
     }
+
+    const Font* withSize(float size) const override;
     ~ShapedFont() override { hb_buffer_destroy(m_buffer); }
 
     float measure(std::string_view text) const override { return shaped(text).width; }
@@ -252,6 +255,7 @@ private:
 
     SystemFontProvider& m_provider;
     Face& m_primary;
+    FontDescription m_description;
     float m_size;
     int m_weight;
     bool m_italic;
@@ -368,7 +372,7 @@ public:
             face = systemFace(fallback);
         }
         if (face)
-            font = std::make_unique<ShapedFont>(*this, *face, d.size, d.weight, d.italic);
+            font = std::make_unique<ShapedFont>(*this, *face, d);
         else
             font = std::make_unique<FallbackFont>(d.size);
         return *m_fonts.emplace(std::move(key), std::move(font)).first->second;
@@ -578,6 +582,13 @@ private:
     std::unordered_set<uint64_t> m_missing;
     std::vector<WebFont> m_webFonts;
 };
+
+const Font* ShapedFont::withSize(float size) const
+{
+    FontDescription d = m_description;
+    d.size = size;
+    return &m_provider.font(d);
+}
 
 const Shaped& ShapedFont::shaped(std::string_view text) const
 {

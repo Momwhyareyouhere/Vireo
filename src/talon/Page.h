@@ -67,8 +67,16 @@ public:
     const dom::Document& document() const { return *m_document; }
     const css::StyledNode* styledRoot() const { return m_styled.get(); }
     const layout::LayoutBox* layoutRoot() const { return m_layout.get(); }
-    const paint::DisplayList& displayList() const { return m_displayList; }
-    float contentHeight() const { return m_displayList.height; }
+    // What to draw: in device pixels, i.e. scaled by zoom x device scale.
+    const paint::DisplayList& displayList() const { return m_zoom * m_deviceScale == 1 ? m_displayList : m_scaledList; }
+    // Height of the page in window units (CSS px x zoom).
+    float contentHeight() const { return m_displayList.height * m_zoom; }
+
+    // Page zoom (1 = 100%), the screen's device pixels per window unit (2 on
+    // a high-DPI screen) and the viewport in window units. Coordinates passed
+    // to and returned from the page are in window units: CSS px x zoom.
+    void setZoom(float zoom, float deviceScale, const layout::Viewport& window);
+    float zoom() const { return m_zoom; }
     const Timings& timings() const { return m_timings; }
     bool quirksMode() const { return m_quirksMode; }
 
@@ -106,7 +114,7 @@ public:
     std::vector<TextMatch> selectionRects() const;
 
     // Where to scroll for "#fragment": the element with that id (or <a name>).
-    std::optional<float> anchorPosition(std::string_view fragment) const;
+
 
     // --- :hover --------------------------------------------------------------
     // The pointer moved to (x, y) in page coordinates (x < 0: it left the
@@ -139,7 +147,18 @@ public:
     const dom::Element* focusedControl() const;
     bool focusedControlTakesText() const;                       // a text field or textarea
     bool isTextControlAt(float x, float y, float scrollY = 0) const; // for the I-beam cursor
-    std::optional<layout::Rect> elementRect(const dom::Element& element) const; // border box
+    std::optional<layout::Rect> elementRect(const dom::Element& element) const // border box
+    {
+        auto r = cssElementRect(element);
+        if (r)
+            *r = { r->x * m_zoom, r->y * m_zoom, r->width * m_zoom, r->height * m_zoom };
+        return r;
+    }
+    std::optional<float> anchorPosition(std::string_view fragment) const
+    {
+        auto y = cssAnchorPosition(fragment);
+        return y ? std::optional<float>(*y * m_zoom) : std::nullopt;
+    }
     const dom::Element* elementById(std::string_view id) const;
 
     std::vector<std::string> selectOptions(const dom::Element& select) const;
@@ -156,6 +175,12 @@ private:
     void build(Subresources subresources, const net::LoadOptions& options);
     void repaint();
     std::vector<const dom::Element*> m_hoverChain;
+    std::optional<layout::Rect> cssElementRect(const dom::Element& element) const;
+    std::optional<float> cssAnchorPosition(std::string_view fragment) const;
+    void updateScaledList();
+    float m_zoom = 1, m_deviceScale = 1;
+    layout::Viewport m_windowViewport { 0, 0 }; // as given to setViewport/setZoom (window units)
+    paint::DisplayList m_scaledList;
     std::optional<std::pair<TextPosition, TextPosition>> m_selection; // anchor, focus
     // The selection in order, if it's still valid for the display list.
     std::optional<std::pair<TextPosition, TextPosition>> orderedSelection() const;

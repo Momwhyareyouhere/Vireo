@@ -29,7 +29,7 @@ struct DisplayItem {
     float x2 = 0, y2 = 0;
     float letterSpacing = 0, wordSpacing = 0; // Text
     bool fixed = false;
-    int sticky = -1; // index into DisplayList::sticky for position: sticky content // part of a position: fixed box: doesn't scroll
+    int sticky = -1; // index into DisplayList::sticky for position: sticky content
 
     // Image: drawn at (x, y) in tiles of tileWidth x tileHeight, repeated as
     // asked and clipped to the clip rect.
@@ -94,6 +94,10 @@ DisplayList buildDisplayList(const layout::LayoutBox& root, layout::FontProvider
 
 // Draws the list onto `canvas`, with page point (0, 0) at (offsetX, offsetY).
 // Items of position: fixed boxes use fixedOffsetY instead (no scrolling).
+// The list drawn `factor` times bigger (page zoom, high-DPI screens): all
+// geometry scaled, text in fonts of the bigger size so it stays sharp.
+DisplayList scaleDisplayList(const DisplayList& list, float factor);
+
 void rasterize(const DisplayList& list, gfx::Canvas& canvas, float offsetX, float offsetY,
                std::optional<float> fixedOffsetY = std::nullopt);
 
