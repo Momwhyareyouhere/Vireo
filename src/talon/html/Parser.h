@@ -16,6 +16,9 @@ namespace talon::html {
 // Not implemented yet: table/select insertion modes, the adoption agency
 // algorithm for misnested formatting tags (<b><i></b></i>), foster
 // parenting, SVG/MathML foreign content and <template>.
+// Parses an HTML fragment (innerHTML) into nodes, as if inside <body>.
+std::vector<std::unique_ptr<dom::Node>> parseFragment(std::string_view html);
+
 class Parser {
 public:
     explicit Parser(std::string_view input);

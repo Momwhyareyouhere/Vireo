@@ -1,6 +1,7 @@
 #pragma once
 
 #include <iosfwd>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -42,6 +43,11 @@ public:
         return raw;
     }
 
+    // Script-driven changes. insertBefore with a null reference appends.
+    Node* insertBefore(std::unique_ptr<Node> child, const Node* reference);
+    std::unique_ptr<Node> removeChild(const Node* child);
+    size_t indexOf(const Node* child) const;
+
 private:
     NodeType m_type;
     Node* m_parent = nullptr;
@@ -69,6 +75,7 @@ public:
     const std::string* getAttribute(std::string_view name) const;
     bool hasAttribute(std::string_view name) const { return getAttribute(name) != nullptr; }
     void setAttribute(std::string_view name, std::string value);
+    void removeAttribute(std::string_view name);
 
     // The words of the class attribute, split once up front because selector
     // matching checks classes constantly.
@@ -88,6 +95,7 @@ public:
     explicit Text(std::string data) : Node(NodeType::Text), m_data(std::move(data)) {}
     const std::string& data() const { return m_data; }
     void appendData(std::string_view more) { m_data.append(more); }
+    void setData(std::string data) { m_data = std::move(data); }
 
 private:
     std::string m_data;
@@ -97,6 +105,7 @@ class Comment final : public Node {
 public:
     explicit Comment(std::string data) : Node(NodeType::Comment), m_data(std::move(data)) {}
     const std::string& data() const { return m_data; }
+    void setData(std::string data) { m_data = std::move(data); }
 
 private:
     std::string m_data;
@@ -117,6 +126,17 @@ public:
 
     // The root <html> element, or nullptr if there is none.
     Element* documentElement() const;
+
+    // Nodes not in the tree (created by a script, or removed from it) are
+    // kept here, so pointers to them stay valid while the page lives.
+    Node* keep(std::unique_ptr<Node> node);
+    // Takes a node out of the tree or the orphans, for moving elsewhere.
+    std::unique_ptr<Node> take(Node* node);
+    // Counts changes made by scripts (the page restyles when it moves).
+    uint64_t version = 0;
+
+private:
+    std::vector<std::unique_ptr<Node>> m_orphans;
 };
 
 // Writes a human-readable, indented view of the tree (for debugging).

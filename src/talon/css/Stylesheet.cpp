@@ -721,4 +721,6 @@ void rewriteUrls(Stylesheet& sheet, const std::function<std::string(std::string_
     }
 }
 
+bool mediaQueryMatches(std::string_view query, int viewportWidth) { return mediaApplies(query, viewportWidth); }
+
 } // namespace talon::css

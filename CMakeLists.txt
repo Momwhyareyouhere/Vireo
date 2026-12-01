@@ -71,6 +71,8 @@ add_library(talon STATIC
     src/talon/js/RegExp.cpp
     src/talon/js/Fiber.cpp
     src/talon/js/Promise.cpp
+    src/talon/script/DomBindings.cpp
+    src/talon/script/DomApi.cpp
     src/talon/net/Cookies.cpp
     src/talon/text/Encoding.cpp
     src/talon/css/Stylesheet.cpp
@@ -106,7 +108,7 @@ if(NOT VIREO_TESTS)
     return()
 endif()
 enable_testing()
-foreach(name html_parser url http encoding css layout paint image loading svg cookie forms font js)
+foreach(name html_parser url http encoding css layout paint image loading svg cookie forms font js script)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)

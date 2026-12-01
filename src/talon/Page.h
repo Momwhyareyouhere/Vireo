@@ -13,7 +13,16 @@
 #include "talon/net/Loader.h"
 #include "talon/paint/DisplayList.h"
 
+namespace talon::js {
+class Realm;
+}
+namespace talon::script {
+class DomBindings;
+}
+
 namespace talon {
+
+class PageScriptHost;
 
 class PageImages;
 class PageForms;
@@ -28,7 +37,7 @@ public:
     using ImageMap = std::unordered_map<std::string, std::shared_ptr<const gfx::Image>>;
 
     struct Timings {
-        double load = 0, parse = 0, stylesheets = 0, style = 0, fonts = 0, images = 0, layout = 0, paint = 0;
+        double load = 0, parse = 0, stylesheets = 0, scripts = 0, style = 0, fonts = 0, images = 0, layout = 0, paint = 0;
         size_t imageCount = 0;
         size_t fontCount = 0;
     };
@@ -169,8 +178,26 @@ public:
     // the HTML standard describes; nullopt if the form can't be submitted.
     std::optional<net::Request> submitForm(const dom::Element& form, const dom::Element* submitter) const;
 
+    // --- Scripts ------------------------------------------------------------
+    // JavaScript runs in pages unless turned off (for every page from then on).
+    static void setScriptingEnabled(bool enabled);
+    static bool scriptingEnabled();
+    js::Realm* realm() { return m_realm.get(); }
+    // After scripts ran outside of loading (events, timers): restyles and
+    // lays the page out again if they changed the document. True if so.
+    bool afterScripts();
+    // A navigation a script asked for (location.href = ...), taken once.
+    std::optional<net::Request> takeNavigation();
+    // Scrolling: the window tells the page where it is; scripts can ask to move.
+    void setScrollPosition(float y) { m_scrollY = y; }
+    std::optional<float> takeScrollRequest();
+
 private:
+    friend class PageScriptHost;
     Page(layout::FontProvider& fonts, const layout::Viewport& viewport);
+    void runScripts(bool fetch, const net::LoadOptions& options);
+    // Styles (and layout, if asked) up to date for a script's question.
+    void flushForScripts(bool needLayout);
 
     void build(Subresources subresources, const net::LoadOptions& options);
     void repaint();
@@ -210,6 +237,17 @@ private:
     paint::DisplayList m_displayList;
     Timings m_timings;
     bool m_quirksMode = false;
+
+    // Scripts. Declared last: destroyed first (bindings before the realm).
+    net::CookieJar* m_cookieJar = nullptr;
+    uint64_t m_styledVersion = 0;   // document version the styled tree reflects
+    uint64_t m_renderedVersion = 0; // ... and the layout
+    float m_scrollY = 0;
+    std::optional<float> m_scrollRequest;
+    std::optional<net::Request> m_navigation;
+    std::unique_ptr<js::Realm> m_realm;
+    std::unique_ptr<PageScriptHost> m_scriptHost;
+    std::unique_ptr<script::DomBindings> m_bindings;
 };
 
 } // namespace talon

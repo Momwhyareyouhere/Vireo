@@ -522,4 +522,25 @@ void Parser::closeParagraphIfInButtonScope()
         popUntil("p");
 }
 
+std::vector<std::unique_ptr<dom::Node>> parseFragment(std::string_view html)
+{
+    std::string source = "<!doctype html><html><head></head><body>";
+    source += html;
+    auto document = Parser(source).parse();
+    std::vector<std::unique_ptr<dom::Node>> out;
+    dom::Element* root = document->documentElement();
+    if (!root)
+        return out;
+    dom::Node* body = nullptr;
+    for (const auto& child : root->children()) {
+        if (child->isElement() && static_cast<const dom::Element&>(*child).tagName() == "body")
+            body = child.get();
+    }
+    if (!body)
+        return out;
+    while (!body->children().empty())
+        out.push_back(body->removeChild(body->children().front().get()));
+    return out;
+}
+
 } // namespace talon::html

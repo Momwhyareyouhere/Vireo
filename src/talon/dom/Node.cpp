@@ -28,6 +28,76 @@ void Element::setAttribute(std::string_view name, std::string value)
         updateClassList();
 }
 
+void Element::removeAttribute(std::string_view name)
+{
+    for (auto it = m_attributes.begin(); it != m_attributes.end(); ++it) {
+        if (it->name == name) {
+            m_attributes.erase(it);
+            if (name == "class")
+                updateClassList();
+            return;
+        }
+    }
+}
+
+Node* Node::insertBefore(std::unique_ptr<Node> child, const Node* reference)
+{
+    Node* raw = child.get();
+    raw->m_parent = this;
+    auto at = m_children.end();
+    for (auto it = m_children.begin(); it != m_children.end(); ++it) {
+        if (it->get() == reference) {
+            at = it;
+            break;
+        }
+    }
+    m_children.insert(at, std::move(child));
+    return raw;
+}
+
+std::unique_ptr<Node> Node::removeChild(const Node* child)
+{
+    for (auto it = m_children.begin(); it != m_children.end(); ++it) {
+        if (it->get() == child) {
+            std::unique_ptr<Node> out = std::move(*it);
+            m_children.erase(it);
+            out->m_parent = nullptr;
+            return out;
+        }
+    }
+    return nullptr;
+}
+
+size_t Node::indexOf(const Node* child) const
+{
+    for (size_t i = 0; i < m_children.size(); ++i) {
+        if (m_children[i].get() == child)
+            return i;
+    }
+    return m_children.size();
+}
+
+Node* Document::keep(std::unique_ptr<Node> node)
+{
+    Node* raw = node.get();
+    m_orphans.push_back(std::move(node));
+    return raw;
+}
+
+std::unique_ptr<Node> Document::take(Node* node)
+{
+    if (Node* parent = node->parent())
+        return parent->removeChild(node);
+    for (auto it = m_orphans.begin(); it != m_orphans.end(); ++it) {
+        if (it->get() == node) {
+            std::unique_ptr<Node> out = std::move(*it);
+            m_orphans.erase(it);
+            return out;
+        }
+    }
+    return nullptr;
+}
+
 bool Element::hasClass(std::string_view name) const
 {
     for (const auto& c : m_classList) {

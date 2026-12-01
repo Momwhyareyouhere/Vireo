@@ -12,6 +12,9 @@
 
 #include "talon/html/Parser.h"
 #include "talon/paint/Gradient.h"
+#include "talon/js/Realm.h"
+#include "talon/script/DomBindings.h"
+#include "talon/net/Cookies.h"
 #include "talon/svg/Svg.h"
 #include "talon/text/Encoding.h"
 
@@ -458,6 +461,13 @@ public:
         : m_document(document)
     {
         indexIds(document);
+    }
+
+    // After scripts changed the document.
+    void reindex()
+    {
+        m_ids.clear();
+        indexIds(m_document);
     }
 
     State& state(const dom::Element& e) const
@@ -1242,8 +1252,18 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     loadStylesheets(subresources != Subresources::None, options);
     m_timings.stylesheets = millisecondsSince(start);
 
+    m_images = std::make_unique<PageImages>(m_response.url);
+    m_forms = std::make_unique<PageForms>(*m_document);
+    m_cookieJar = options.cookies;
+    if (scriptingEnabled() && !m_imageDocument) {
+        start = Clock::now();
+        runScripts(subresources != Subresources::None, options);
+        m_timings.scripts = millisecondsSince(start);
+    }
+
     start = Clock::now();
     m_styled = m_resolver->resolve(*m_document);
+    m_styledVersion = m_document->version;
     m_timings.style = millisecondsSince(start);
 
     if (subresources != Subresources::None && !m_fontFaces.empty()) {
@@ -1253,8 +1273,6 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     }
 
     start = Clock::now();
-    m_images = std::make_unique<PageImages>(m_response.url);
-    m_forms = std::make_unique<PageForms>(*m_document);
     collectImages();
     if (m_imageDocument) {
         // The image is the response itself: no need to fetch it again.
@@ -1272,6 +1290,7 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     m_timings.images = millisecondsSince(start);
 
     relayout();
+    m_renderedVersion = m_document->version;
 }
 
 void Page::loadStylesheets(bool fetch, const net::LoadOptions& options)
@@ -1688,6 +1707,253 @@ std::optional<net::URL> Page::linkAt(float x, float y, float scrollY) const
             return net::URL::parse(*href, &m_response.url);
     }
     return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Scripts
+// ---------------------------------------------------------------------------
+
+namespace {
+std::atomic<bool> g_scripting { true };
+} // namespace
+
+void Page::setScriptingEnabled(bool enabled) { g_scripting = enabled; }
+bool Page::scriptingEnabled() { return g_scripting; }
+
+// What the DOM bindings ask the page.
+class PageScriptHost final : public script::ScriptHost {
+public:
+    explicit PageScriptHost(Page& page) : m_page(page) {}
+
+    const net::URL& documentUrl() const override { return m_page.m_response.url; }
+    std::optional<layout::Rect> elementBox(const dom::Element& element) override
+    {
+        m_page.flushForScripts(true);
+        return m_page.cssElementRect(element);
+    }
+    const css::ComputedStyle* computedStyle(const dom::Element& element) override
+    {
+        m_page.flushForScripts(false);
+        const css::ComputedStyle* found = nullptr;
+        auto walk = [&](auto& self, const css::StyledNode& n) -> void {
+            if (found)
+                return;
+            if (n.node == &element) {
+                found = &n.style;
+                return;
+            }
+            for (const auto& c : n.children)
+                self(self, *c);
+        };
+        if (m_page.m_styled)
+            walk(walk, *m_page.m_styled);
+        return found;
+    }
+    layout::Viewport viewportSize() const override { return m_page.m_viewport; }
+    float scrollPosition() const override { return m_page.m_scrollY; }
+    void scrollTo(float y) override { m_page.m_scrollRequest = std::max(0.f, y); }
+    std::string controlValue(const dom::Element& e) override
+    {
+        if (!m_page.m_forms)
+            return {};
+        auto& state = m_page.m_forms->state(e);
+        if (tagOf(e) == "select") {
+            auto options = m_page.m_forms->optionsOf(e);
+            return state.selected >= 0 && state.selected < static_cast<int>(options.size()) ? optionValue(*options[static_cast<size_t>(state.selected)]) : "";
+        }
+        std::string type = tagOf(e) == "input" ? inputType(e) : "";
+        if (type == "checkbox" || type == "radio") {
+            const std::string* v = e.getAttribute("value");
+            return v ? *v : "on";
+        }
+        return state.value;
+    }
+    void setControlValue(const dom::Element& e, const std::string& value) override
+    {
+        if (!m_page.m_forms)
+            return;
+        auto& state = m_page.m_forms->state(e);
+        if (tagOf(e) == "select") {
+            auto options = m_page.m_forms->optionsOf(e);
+            state.selected = -1;
+            for (size_t i = 0; i < options.size(); ++i) {
+                if (optionValue(*options[i]) == value) {
+                    state.selected = static_cast<int>(i);
+                    break;
+                }
+            }
+            return;
+        }
+        state.value = value;
+    }
+    bool controlChecked(const dom::Element& e) override { return m_page.m_forms && m_page.m_forms->state(e).checked; }
+    void setControlChecked(const dom::Element& e, bool checked) override
+    {
+        if (m_page.m_forms)
+            m_page.m_forms->state(e).checked = checked;
+    }
+    std::string cookies() override { return m_page.m_cookieJar ? m_page.m_cookieJar->header(m_page.m_response.url) : ""; }
+    void setCookie(const std::string& cookie) override
+    {
+        if (m_page.m_cookieJar)
+            m_page.m_cookieJar->store(m_page.m_response.url, cookie);
+    }
+    void navigate(const net::URL& url, bool) override
+    {
+        net::Request request;
+        request.url = url;
+        m_page.m_navigation = request;
+    }
+
+private:
+    Page& m_page;
+};
+
+void Page::flushForScripts(bool needLayout)
+{
+    if (!m_resolver)
+        return;
+    if (!m_styled || m_styledVersion != m_document->version) {
+        m_layout.reset();
+        m_styled = m_resolver->resolve(*m_document);
+        m_styledVersion = m_document->version;
+    }
+    if (needLayout && !m_layout && m_styled)
+        m_layout = layout::layoutDocument(*m_styled, m_viewport, m_fonts, m_images.get());
+}
+
+void Page::runScripts(bool fetch, const net::LoadOptions& options)
+{
+    // Scripts we can run: classic JavaScript (not modules, not templates).
+    auto runnable = [](const dom::Element& e) {
+        const std::string* type = e.getAttribute("type");
+        if (!type)
+            return true;
+        std::string t = *type;
+        for (char& c : t)
+            c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        return t.empty() || t == "text/javascript" || t == "application/javascript" || t == "text/ecmascript" || t == "application/x-javascript";
+    };
+    auto collect = [&](std::vector<const dom::Element*>& out) {
+        auto walk = [&](auto& self, const dom::Node& n) -> void {
+            for (const auto& c : n.children()) {
+                if (c->isElement()) {
+                    const auto& e = static_cast<const dom::Element&>(*c);
+                    if (e.tagName() == "script" && runnable(e))
+                        out.push_back(&e);
+                    else if (e.tagName() == "template")
+                        continue;
+                }
+                self(self, *c);
+            }
+        };
+        walk(walk, *m_document);
+    };
+    std::vector<const dom::Element*> scripts;
+    collect(scripts);
+
+    m_realm = std::make_unique<js::Realm>();
+    m_realm->console = [url = m_response.url.serialize()](std::string_view level, std::string_view text) {
+        std::cerr << "[" << level << "] " << text << "\n";
+    };
+    m_scriptHost = std::make_unique<PageScriptHost>(*this);
+    m_bindings = std::make_unique<script::DomBindings>(*m_realm, *m_document, *m_scriptHost);
+    js::Value documentWrapper = m_bindings->wrap(m_document.get());
+    auto setReadyState = [&](const char* state) {
+        js::Property p;
+        p.value = js::Value::string(state);
+        p.enumerable = false;
+        documentWrapper.asObject()->properties.set("\x01readyState", p);
+    };
+    setReadyState("loading");
+
+    // Run scripts in document order; scripts that scripts add run after.
+    std::unordered_set<const dom::Element*> ran;
+    constexpr size_t kMaxScripts = 200;
+    for (int round = 0; round < 5 && !scripts.empty(); ++round) {
+        std::vector<net::URL> urls;
+        std::vector<size_t> external;
+        for (size_t i = 0; i < scripts.size(); ++i) {
+            const std::string* src = scripts[i]->getAttribute("src");
+            if (src && fetch) {
+                if (auto url = net::URL::parse(*src, &m_response.url)) {
+                    urls.push_back(*url);
+                    external.push_back(i);
+                }
+            }
+        }
+        auto responses = net::loadAll(urls, options);
+        std::unordered_map<size_t, std::string> sources;
+        for (size_t k = 0; k < external.size(); ++k) {
+            if (responses[k] && responses[k]->status < 400)
+                sources[external[k]] = std::move(responses[k]->body);
+            else
+                std::cerr << "[error] script " << urls[k].serialize() << ": " << (responses[k] ? responses[k]->reason : responses[k].error()) << "\n";
+        }
+        for (size_t i = 0; i < scripts.size(); ++i) {
+            if (options.stop.stop_requested() || ran.size() >= kMaxScripts)
+                break;
+            const dom::Element* script = scripts[i];
+            ran.insert(script);
+            std::string name, source;
+            if (script->getAttribute("src")) {
+                auto it = sources.find(i);
+                if (it == sources.end())
+                    continue;
+                source = std::move(it->second);
+                name = *script->getAttribute("src");
+            } else {
+                source = textContent(*script);
+                name = "inline script";
+            }
+            m_realm->beginTask();
+            auto result = m_realm->evaluate(source, name);
+            if (!result)
+                std::cerr << "[error] " << result.error() << "\n";
+        }
+        // Scripts inserted by scripts (loaders) run next.
+        std::vector<const dom::Element*> all;
+        collect(all);
+        scripts.clear();
+        for (const dom::Element* e : all) {
+            if (!ran.contains(e))
+                scripts.push_back(e);
+        }
+    }
+    setReadyState("complete");
+    m_forms->reindex();
+    if (const dom::Element* title = findElement(*m_document, "title"))
+        m_title = collapseWhitespace(textContent(*title));
+}
+
+bool Page::afterScripts()
+{
+    if (!m_document || m_document->version == m_renderedVersion)
+        return false;
+    if (m_forms)
+        m_forms->reindex();
+    m_styled = m_resolver->resolve(*m_document);
+    m_styledVersion = m_document->version;
+    if (const dom::Element* title = findElement(*m_document, "title"))
+        m_title = collapseWhitespace(textContent(*title));
+    collectImages();
+    relayout();
+    m_renderedVersion = m_document->version;
+    return true;
+}
+
+std::optional<net::Request> Page::takeNavigation()
+{
+    auto n = std::move(m_navigation);
+    m_navigation.reset();
+    return n;
+}
+
+std::optional<float> Page::takeScrollRequest()
+{
+    auto s = m_scrollRequest;
+    m_scrollRequest.reset();
+    return s;
 }
 
 } // namespace talon

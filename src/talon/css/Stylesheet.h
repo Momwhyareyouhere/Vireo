@@ -66,6 +66,9 @@ Stylesheet parseStylesheet(std::string_view css, int viewportWidth = 1280);
 std::vector<Declaration> parseDeclarations(std::string_view block);
 std::optional<Selector> parseSelector(std::string_view text);
 
+// Whether a media query list ("(max-width: 600px), print") applies.
+bool mediaQueryMatches(std::string_view query, int viewportWidth);
+
 // The URL inside a CSS url(...) value, if `value` is one.
 std::optional<std::string> cssUrl(std::string_view value);
 
