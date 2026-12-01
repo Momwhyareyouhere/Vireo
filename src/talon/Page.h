@@ -85,6 +85,26 @@ public:
     };
     std::vector<TextMatch> findText(std::string_view query) const;
 
+    // --- Text selection ------------------------------------------------------
+    // A place in the page's text: a text item of the display list and a byte
+    // offset into it. Items are in painting order, which is document order
+    // except for positioned boxes.
+    struct TextPosition {
+        size_t item = 0;
+        size_t offset = 0;
+        friend auto operator<=>(const TextPosition&, const TextPosition&) = default;
+    };
+    // The text position nearest to the point (page coordinates).
+    std::optional<TextPosition> textPositionAt(float x, float y, float scrollY) const;
+    void setSelection(TextPosition anchor, TextPosition focus);
+    void clearSelection() { m_selection.reset(); }
+    bool selectWordAt(float x, float y, float scrollY);
+    void selectAll();
+    bool hasSelection() const;
+    std::string selectedText() const;
+    // Highlight rectangles for the selection (same coordinates as findText).
+    std::vector<TextMatch> selectionRects() const;
+
     // Where to scroll for "#fragment": the element with that id (or <a name>).
     std::optional<float> anchorPosition(std::string_view fragment) const;
 
@@ -136,6 +156,9 @@ private:
     void build(Subresources subresources, const net::LoadOptions& options);
     void repaint();
     std::vector<const dom::Element*> m_hoverChain;
+    std::optional<std::pair<TextPosition, TextPosition>> m_selection; // anchor, focus
+    // The selection in order, if it's still valid for the display list.
+    std::optional<std::pair<TextPosition, TextPosition>> orderedSelection() const;
     const dom::Node* hitNode(float x, float y, float scrollY) const;
     Interaction activate(const dom::Element& control);
     void loadStylesheets(bool fetch, const net::LoadOptions& options);

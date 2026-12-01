@@ -1,6 +1,7 @@
 #include "BrowserWindow.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -36,6 +37,7 @@ struct Theme {
     Color tabStrip, tab, toolbar, border, icon, iconDisabled;
     Color field, fieldBorder, focus, selection, text, mutedText;
     Color findMatch, findCurrent;
+    Color pageSelection; // selected page text, drawn over it
 };
 
 Theme lightTheme()
@@ -43,7 +45,7 @@ Theme lightTheme()
     return { { 222, 222, 226, 255 }, { 236, 236, 239, 255 }, { 246, 246, 247, 255 }, { 210, 210, 216, 255 },
              { 60, 60, 67, 255 }, { 190, 190, 196, 255 }, { 255, 255, 255, 255 }, { 200, 200, 206, 255 },
              { 52, 120, 246, 255 }, { 180, 213, 254, 255 }, { 28, 28, 30, 255 }, { 120, 120, 128, 255 },
-             { 255, 230, 0, 110 }, { 255, 150, 0, 170 } };
+             { 255, 230, 0, 110 }, { 255, 150, 0, 170 }, { 52, 120, 246, 80 } };
 }
 
 Theme darkTheme()
@@ -51,7 +53,7 @@ Theme darkTheme()
     return { { 24, 25, 28, 255 }, { 36, 37, 41, 255 }, { 43, 44, 49, 255 }, { 20, 20, 23, 255 },
              { 220, 220, 226, 255 }, { 105, 105, 112, 255 }, { 30, 31, 35, 255 }, { 70, 71, 78, 255 },
              { 96, 156, 255, 255 }, { 50, 85, 140, 255 }, { 236, 236, 240, 255 }, { 150, 150, 158, 255 },
-             { 255, 230, 0, 110 }, { 255, 150, 0, 170 } };
+             { 255, 230, 0, 110 }, { 255, 150, 0, 170 }, { 96, 156, 255, 90 } };
 }
 
 const char* kStartPage = R"HTML(<!doctype html>
@@ -985,7 +987,11 @@ private:
             mouseMoved(event.motion.x, event.motion.y);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            return mousePressed(event.button.button, event.button.x, event.button.y);
+            return mousePressed(event.button.button, event.button.x, event.button.y, event.button.clicks);
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (event.button.button == SDL_BUTTON_LEFT)
+                m_selecting = false;
+            break;
         case SDL_EVENT_TEXT_INPUT:
             if (m_focus == Focus::Address) {
                 m_address.insert(event.text.text);
@@ -1151,6 +1157,22 @@ private:
             return true;
         }
 
+        if (t.page && ctrl && key == SDLK_C) {
+            if (std::string text = t.page->selectedText(); !text.empty())
+                SDL_SetClipboardText(text.c_str());
+            return true;
+        }
+        if (t.page && ctrl && key == SDLK_A) {
+            t.page->selectAll();
+            m_dirty = true;
+            return true;
+        }
+        if (t.page && key == SDLK_ESCAPE && t.page->hasSelection()) {
+            t.page->clearSelection();
+            m_dirty = true;
+            return true;
+        }
+
         float page = viewport().height * 0.9f;
         switch (key) {
         case SDLK_DOWN: scrollBy(m_config.scrollStep); break;
@@ -1184,6 +1206,16 @@ private:
 
     void mouseMoved(float x, float y)
     {
+        if (m_selecting && tab().page) {
+            Tab& t = tab();
+            float clampedY = std::clamp(y, pageTop(), pageBottom() - 1);
+            if (auto at = t.page->textPositionAt(x, clampedY - pageTop() + t.scrollY, t.scrollY)) {
+                t.page->setSelection(m_selectionAnchor, *at);
+                m_dirty = true;
+            }
+            SDL_SetCursor(m_textCursor);
+            return;
+        }
         std::string hover;
         SDL_Cursor* cursor = m_arrowCursor;
         if (m_selectOpen) {
@@ -1213,7 +1245,7 @@ private:
         }
     }
 
-    bool mousePressed(uint8_t button, float x, float y)
+    bool mousePressed(uint8_t button, float x, float y, int clicks = 1)
     {
         Tab& t = tab();
         if (button == SDL_BUTTON_X1) {
@@ -1293,8 +1325,22 @@ private:
             }
         }
         setFocus(Focus::Page);
-        if (auto link = linkAt(x, y))
+        if (auto link = linkAt(x, y)) {
             followLink(*link, ctrl);
+            return true;
+        }
+        // Text selection: drag to select, double-click for a word.
+        if (t.page && y >= pageTop() && y < pageBottom()) {
+            float pageY = y - pageTop() + t.scrollY;
+            t.page->clearSelection();
+            if (clicks >= 2) {
+                t.page->selectWordAt(x, pageY, t.scrollY);
+            } else if (auto at = t.page->textPositionAt(x, pageY, t.scrollY)) {
+                m_selectionAnchor = *at;
+                m_selecting = true;
+            }
+            m_dirty = true;
+        }
         return true;
     }
 
@@ -1354,6 +1400,10 @@ private:
         if (t.page) {
             talon::paint::rasterize(t.page->displayList(), m_canvas, 0, static_cast<float>(top) - t.scrollY, static_cast<float>(top));
             drawMatches();
+            for (const auto& r : t.page->selectionRects()) {
+                float ry = r.rect.y + pageTop() - (r.fixed ? 0 : t.scrollY);
+                m_canvas.fillRect(r.rect.x, ry, r.rect.width, r.rect.height, m_theme.pageSelection);
+            }
         }
         drawScrollbar();
         drawStatus();
@@ -1582,7 +1632,9 @@ private:
     // --- Snapshots for testing ---------------------------------------------
     // VIREO_SNAPSHOT=out.png saves the window as a PNG and quits once every
     // tab has loaded; VIREO_SNAPSHOT_FIND=words opens the find bar first, and
-    // VIREO_SNAPSHOT_TYPE=text types into the first text field.
+    // VIREO_SNAPSHOT_TYPE=text types into the first text field;
+    // VIREO_SNAPSHOT_DRAG=x1,y1,x2,y2 drags out a text selection, and
+    // VIREO_SNAPSHOT_COPY=file saves the selected text.
 
     bool snapshotReady()
     {
@@ -1604,6 +1656,18 @@ private:
             m_find.set(find);
             m_find.selectAll = false;
             updateMatches(true);
+        }
+        if (const char* drag = std::getenv("VIREO_SNAPSHOT_DRAG"); drag && !m_snapshotDragDone) {
+            // "x1,y1,x2,y2" in window pixels: press, move and release the mouse
+            m_snapshotDragDone = true;
+            float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+            if (std::sscanf(drag, "%f,%f,%f,%f", &x1, &y1, &x2, &y2) == 4) {
+                mousePressed(SDL_BUTTON_LEFT, x1, y1);
+                mouseMoved(x2, y2);
+                m_selecting = false;
+                if (const char* out = std::getenv("VIREO_SNAPSHOT_COPY"))
+                    writeFile(out, tab().page ? tab().page->selectedText() : "");
+            }
         }
         render();
         m_canvas.writePng(path);
@@ -1641,8 +1705,11 @@ private:
     bool m_findOpen = false;
     bool m_findDirty = false;
     std::vector<talon::Page::TextMatch> m_matches;
+    bool m_selecting = false; // dragging out a text selection
+    talon::Page::TextPosition m_selectionAnchor;
     int m_matchIndex = -1;
     bool m_snapshotFindDone = false;
+    bool m_snapshotDragDone = false;
     bool m_snapshotTypeDone = false;
 
     std::string m_hoverLink;

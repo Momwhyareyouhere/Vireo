@@ -1472,6 +1472,145 @@ std::vector<Page::TextMatch> Page::findText(std::string_view query) const
     return matches;
 }
 
+namespace {
+
+bool isTextItem(const paint::DisplayItem& item) { return item.kind == paint::DisplayItem::Kind::Text && item.font && !item.text.empty(); }
+
+bool isWordByte(char c)
+{
+    auto u = static_cast<unsigned char>(c);
+    return u >= 0x80 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '\'';
+}
+
+} // namespace
+
+std::optional<Page::TextPosition> Page::textPositionAt(float x, float y, float scrollY) const
+{
+    // The nearest text: first by line (vertical distance), then horizontally.
+    std::optional<TextPosition> best;
+    float bestDy = 0, bestDx = 0;
+    const auto& items = m_displayList.items;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        if (!isTextItem(item))
+            continue;
+        float py = item.fixed ? y - scrollY : y;
+        float top = item.baseline - item.font->ascent(), bottom = item.baseline + item.font->descent();
+        float dy = py < top ? top - py : py > bottom ? py - bottom : 0;
+        float dx = x < item.x ? item.x - x : x > item.x + item.width ? x - item.x - item.width : 0;
+        if (!best || dy < bestDy - 0.5f || (std::abs(dy - bestDy) <= 0.5f && dx < bestDx)) {
+            best = TextPosition { i, item.font->offsetAt(item.text, x - item.x) };
+            bestDy = dy;
+            bestDx = dx;
+        }
+    }
+    return best;
+}
+
+void Page::setSelection(TextPosition anchor, TextPosition focus) { m_selection = std::pair { anchor, focus }; }
+
+std::optional<std::pair<Page::TextPosition, Page::TextPosition>> Page::orderedSelection() const
+{
+    if (!m_selection)
+        return std::nullopt;
+    auto [a, b] = *m_selection;
+    if (b < a)
+        std::swap(a, b);
+    const auto& items = m_displayList.items;
+    if (b.item >= items.size() || !isTextItem(items[a.item]) || !isTextItem(items[b.item]))
+        return std::nullopt; // the page changed under it
+    a.offset = std::min(a.offset, items[a.item].text.size());
+    b.offset = std::min(b.offset, items[b.item].text.size());
+    if (a == b)
+        return std::nullopt;
+    return std::pair { a, b };
+}
+
+bool Page::hasSelection() const { return orderedSelection().has_value(); }
+
+bool Page::selectWordAt(float x, float y, float scrollY)
+{
+    auto at = textPositionAt(x, y, scrollY);
+    if (!at)
+        return false;
+    const std::string& text = m_displayList.items[at->item].text;
+    size_t start = std::min(at->offset, text.size()), end = start;
+    if (end < text.size() && isWordByte(text[end])) {
+        while (start > 0 && isWordByte(text[start - 1]))
+            --start;
+        while (end < text.size() && isWordByte(text[end]))
+            ++end;
+    } else if (end < text.size()) { // punctuation or a space: select that one character
+        ++end;
+        while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80)
+            ++end;
+    }
+    setSelection({ at->item, start }, { at->item, end });
+    return start != end;
+}
+
+void Page::selectAll()
+{
+    const auto& items = m_displayList.items;
+    std::optional<size_t> first, last;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (isTextItem(items[i])) {
+            if (!first)
+                first = i;
+            last = i;
+        }
+    }
+    if (first)
+        setSelection({ *first, 0 }, { *last, items[*last].text.size() });
+}
+
+std::string Page::selectedText() const
+{
+    auto range = orderedSelection();
+    if (!range)
+        return {};
+    auto [a, b] = *range;
+    const auto& items = m_displayList.items;
+    std::string out;
+    const paint::DisplayItem* previous = nullptr;
+    for (size_t i = a.item; i <= b.item; ++i) {
+        const auto& item = items[i];
+        if (!isTextItem(item))
+            continue;
+        size_t from = i == a.item ? a.offset : 0, to = i == b.item ? b.offset : item.text.size();
+        if (previous) {
+            if (std::abs(item.baseline - previous->baseline) > 2 || item.fixed != previous->fixed)
+                out += '\n';
+            else if (item.x > previous->x + previous->width + 1 && !out.ends_with(' ') && item.text.front() != ' ')
+                out += ' ';
+        }
+        out += item.text.substr(from, to - from);
+        previous = &item;
+    }
+    return out;
+}
+
+std::vector<Page::TextMatch> Page::selectionRects() const
+{
+    std::vector<TextMatch> rects;
+    auto range = orderedSelection();
+    if (!range)
+        return rects;
+    auto [a, b] = *range;
+    const auto& items = m_displayList.items;
+    for (size_t i = a.item; i <= b.item; ++i) {
+        const auto& item = items[i];
+        if (!isTextItem(item))
+            continue;
+        size_t from = i == a.item ? a.offset : 0, to = i == b.item ? b.offset : item.text.size();
+        float x0 = item.x + item.font->xAt(item.text, from), x1 = item.x + item.font->xAt(item.text, to);
+        float top = item.baseline - item.font->ascent();
+        if (x1 > x0)
+            rects.push_back({ { x0, top, x1 - x0, item.font->ascent() + item.font->descent() }, item.fixed });
+    }
+    return rects;
+}
+
 std::optional<net::URL> Page::linkAt(float x, float y, float scrollY) const
 {
     if (!m_layout)

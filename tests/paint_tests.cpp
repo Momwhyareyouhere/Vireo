@@ -342,6 +342,30 @@ int main()
         expect("pages without :hover rules skip the work", !page->hover(5, 5, 0));
     }
 
+    // --- Text selection (8px per character at 16px, lines 20px apart) ---
+    {
+        auto page = pageFrom("<body style='margin:0'><p style='margin:0'>hello world</p><p style='margin:0'>second line</p>", fonts);
+        auto start = page->textPositionAt(8 * 3 + 1, 5, 0);
+        expect("position in the first line", start && start->offset == 3);
+        auto end = page->textPositionAt(8 * 6 + 1, 25, 0);
+        expect("position in the second line", end && end->offset == 6 && end->item > start->item);
+        page->setSelection(*start, *end);
+        expectEqual("selected text across lines", page->selectedText(), "lo world\nsecond");
+        expectEqual("one highlight per line", page->selectionRects().size(), size_t { 2 });
+        page->setSelection(*end, *start);
+        expectEqual("backwards selection", page->selectedText(), "lo world\nsecond");
+        auto below = page->textPositionAt(500, 300, 0);
+        expect("below everything: the end of the last line", below && below->offset == 11);
+        expect("double-click selects a word", page->selectWordAt(8 * 8, 5, 0));
+        expectEqual("the word", page->selectedText(), "world");
+        page->selectAll();
+        expectEqual("select all", page->selectedText(), "hello world\nsecond line");
+        page->clearSelection();
+        expect("cleared", !page->hasSelection() && page->selectionRects().empty());
+        page->setSelection(*start, *start);
+        expect("an empty selection is no selection", !page->hasSelection());
+    }
+
     // --- Page: links and anchors ---
     {
         auto page = pageFrom("<body style='margin:0'><p style='margin:0'>go <a href='/next?x=1'>here</a></p>"

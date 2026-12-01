@@ -26,7 +26,7 @@ tests/         engine tests and sample pages
 
 Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType, fontconfig, SDL3, libpng,
 libjpeg-turbo, giflib and libwebp
-(`pacman -S cmake openssl zlib freetype2 fontconfig sdl3 libpng libjpeg-turbo giflib libwebp`).
+(`pacman -S cmake openssl zlib freetype2 fontconfig harfbuzz sdl3 libpng libjpeg-turbo giflib libwebp`).
 
 ```sh
 cmake -B build -G Ninja
@@ -55,6 +55,7 @@ ctest --test-dir build                          # run tests
 | `Ctrl+F`, `F3` / `Shift+F3` | find in page, next / previous match |
 | `Alt+Left` / `Alt+Right`, `F5`, `Esc` | back / forward, reload, stop |
 | middle-click or `Ctrl`+click a link | open it in a background tab |
+| drag, double-click, `Ctrl+A` / `Ctrl+C` | select text, select a word, select all / copy |
 | `Space`, arrows, `PgUp`/`PgDn`, `Home`/`End` | scroll |
 | `Ctrl+Q` | quit (open tabs come back next time) |
 
@@ -130,10 +131,13 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
     only the hovered subtree, repaint or relayout as needed), position: sticky,
     text-overflow: ellipsis, letter-spacing, word-spacing, list-style-position: inside
 
+16. **Text** ✅ shaping with HarfBuzz (kerning, ligatures, Arabic, Indic, Thai), font
+    fallback for characters the font lacks, color emoji (sequences, skin tones, flags),
+    web fonts from @font-face (WOFF2, WOFF, TTF/OTF; weight ranges, unicode-range),
+    text selection by dragging or double-click, select all and copy
+
 ### Next, in order
 
-16. **Text**: web fonts (@font-face), text shaping and font fallback (HarfBuzz) for
-    emoji and non-Latin scripts, text selection and copy
 17. **Browser features**: bookmarks, saved history, downloads, zoom, sharp rendering
     on high-DPI screens
 18. **Speed**: connection reuse (keep-alive), HTTP cache, profiling and tuning
@@ -151,6 +155,9 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
 - **Paint**: animated GIFs, partial opacity on images, CSS masks; scale/rotate/skew
   transforms, inset box-shadows, per-side colors on rounded borders, conic gradients,
   sticky with bottom/left/right, :hover with sibling combinators (`:hover + x`).
+- **Text**: right-to-left line order (bidi; Arabic and Hebrew words come out left to
+  right), vertical text, hyphenation, fonts for non-Latin unicode-range subsets,
+  font-display, selection inside form fields, triple-click, auto-scroll while dragging.
 - **SVG**: text, real gradients and patterns, clip paths, masks, filters, dashes,
   miter joins.
 - **HTML parser**: table/select insertion modes (no implied `<tbody>`), the adoption
