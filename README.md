@@ -87,6 +87,7 @@ cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/c
 history = true           # remember visited pages (~/.local/share/vireo/history)
 scale = auto             # high-DPI: auto asks the system, or e.g. 1.5 / 2
 download_dir =           # empty: your Downloads folder
+cache_size = 100         # MB of HTTP cache in ~/.cache/vireo/http (0 = off)
 ```
 
 Downloads (attachments and files Vireo can't show, like archives and PDFs)
@@ -163,9 +164,14 @@ bottom and on `about:downloads`.
     with progress (download bar, about:downloads, cancel, show in folder), images
     opened on their own
 
+18. **Speed** ✅ kept-alive connections (8 Wikipedia pages 1.5 s -> 0.6 s), a disk
+    HTTP cache with revalidation (second visits 2-8x faster), no more exponential
+    layout on nested tables (Wikipedia "Bird": 173 s -> 0.4 s), an ancestor Bloom
+    filter and layered CSS variables (GitHub styling 551 -> 125 ms), styled trees
+    3.4x smaller (shared inherited properties), lighter font caches
+
 ### Next, in order
 
-18. **Speed**: connection reuse (keep-alive), HTTP cache, profiling and tuning
 19. **JavaScript**: our own engine (tokenizer, parser, interpreter, garbage
     collector), then DOM bindings, events, timers and fetch; QuickJS as a fallback
     if our engine can't keep up with real sites
@@ -173,7 +179,10 @@ bottom and on `about:downloads`.
 ### Known gaps in what's done
 
 - **Networking**: HTTP/2, proxies, Brotli, encodings beyond UTF-8 and windows-1252.
-- **CSS**: :nth-child/:is/:where/:has, @import, Bloom-filtered descendant matching.
+- **CSS**: :nth-child/:is/:where/:has, @import.
+- **Speed**: HTTP/2, incremental layout (any change lays out the whole page),
+  stylesheets parsed lazily, Brotli; on big sites the parsed CSS is the biggest
+  piece of memory (GitHub: 3.3 MB of CSS -> 14 MB of rules).
 - **Layout**: subgrid, grid-auto-flow: column/dense, table-layout: fixed, collapsed
   table borders, running CSS animations (only their end state is shown),
   parent/child margin collapsing.
