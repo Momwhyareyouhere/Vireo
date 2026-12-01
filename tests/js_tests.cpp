@@ -219,6 +219,37 @@ int main()
     check(realm, "encodeURIComponent('a b&c/é') + decodeURIComponent('%E2%9C%93')", "'a%20b%26c%2F%C3%A9✓'");
     check(realm, "isFinite('12') && !isFinite(Infinity)", "true");
 
+    // --- Regular expressions ---
+    check(realm, "/a+b/.test('xaaab')", "true");
+    check(realm, "/^\\d{3}-\\d{4}$/.test('555-1234') && !/^\\d{3}$/.test('12')", "true");
+    check(realm, "'2024-01-15'.match(/(\\d+)-(\\d+)-(\\d+)/).slice(1)", "[ '2024', '01', '15' ]");
+    check(realm, "'a1b22c333'.match(/\\d+/g)", "[ '1', '22', '333' ]");
+    check(realm, "'Hello World'.replace(/o/g, '0')", "'Hell0 W0rld'");
+    check(realm, "'John Smith'.replace(/(\\w+)\\s(\\w+)/, '$2, $1')", "'Smith, John'");
+    check(realm, "'abc'.replace(/b/, m => m.toUpperCase())", "'aBc'");
+    check(realm, "'a, b,c ,d'.split(/\\s*,\\s*/)", "[ 'a', 'b', 'c', 'd' ]");
+    check(realm, "'a1b2c'.split(/(\\d)/)", "[ 'a', '1', 'b', '2', 'c' ]");
+    check(realm, "'abc'.split(/(?:)/)", "[ 'a', 'b', 'c' ]");
+    check(realm, "/HELLO/i.test('say hello')", "true");
+    check(realm, "'line1\\nline2'.match(/^line2$/m)[0]", "'line2'");
+    check(realm, "/a.c/.test('a\\nc') + ' ' + /a.c/s.test('a\\nc')", "'false true'");
+    check(realm, "const named = /(?<year>\\d{4})-(?<month>\\d{2})/.exec('on 2023-07'); [named.groups.year, named.groups.month, named.index]",
+          "[ '2023', '07', 3 ]");
+    check(realm, "'price: 30 dollars'.replace(/(?<n>\\d+)/, '[$<n>]')", "'price: [30] dollars'");
+    check(realm, "/(\\w)\\1/.test('hello') && !/(\\w)\\1/.test('abc')", "true");
+    check(realm, "'foobar'.match(/foo(?=bar)/)[0] + 'foobaz'.search(/foo(?!bar)/)", "'foo0'");
+    check(realm, "'$10 $20'.match(/(?<=\\$)\\d+/g)", "[ '10', '20' ]");
+    check(realm, "'aaa'.match(/a+?/)[0] + 'aaa'.match(/a{2}/)[0]", "'aaa'");
+    check(realm, "'<b>x</b><b>y</b>'.match(/<b>.*?<\\/b>/g)", "[ '<b>x</b>', '<b>y</b>' ]");
+    check(realm, "const gre = /o/g; [gre.exec('foo').index, gre.lastIndex, gre.exec('foo').index, gre.exec('foo')]", "[ 1, 2, 2, null ]");
+    check(realm, "[...'a1b2'.matchAll(/[a-z](\\d)/g)].map(m => m[1])", "[ '1', '2' ]");
+    check(realm, "/[^a-c]/.test('abc') + ' ' + /[\\w.-]+@[\\w-]+\\.\\w+/.test('me.x@ex-ample.com')", "'false true'");
+    check(realm, "'café'.match(/\\bcaf./)[0]", "'café'");
+    check(realm, "'x'.repeat(10000).replace(/x+$/, 'y')", "'y'");
+    check(realm, "String(/a\\/b/gi) + new RegExp('\\\\d', 'g').source", "'/a\\\\/b/gi\\\\d'");
+    check(realm, "new RegExp('(')", "ERROR SyntaxError: Invalid regular expression: /(/: Missing ')' (test:1)");
+    check(realm, "'tel: 555'.replace(/\\D/g, '')", "'555'");
+
     // --- Errors and limits ---
     check(realm, "function deep() { return deep() } try { deep() } catch (e) { e instanceof RangeError }", "true");
     check(realm, "let x = ", "ERROR SyntaxError: unexpected end of input (test:1)");

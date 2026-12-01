@@ -21,5 +21,6 @@ std::string inspect(Realm& realm, const Value& v, int depth = 0);
 
 void installText(Realm& realm);  // String, Number, Math, JSON, Date, URI functions
 void installObjects(Realm& realm); // Object, Function, Array, Symbol, Error, Map, Set, Reflect, console, globals
+void installRegExp(Realm& realm);
 
 } // namespace talon::js::builtins

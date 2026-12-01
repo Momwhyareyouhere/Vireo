@@ -68,6 +68,7 @@ add_library(talon STATIC
     src/talon/js/Interpreter.cpp
     src/talon/js/Builtins.cpp
     src/talon/js/BuiltinsText.cpp
+    src/talon/js/RegExp.cpp
     src/talon/net/Cookies.cpp
     src/talon/text/Encoding.cpp
     src/talon/css/Stylesheet.cpp

@@ -1245,6 +1245,7 @@ void Realm::installBuiltins()
 
     builtins::installObjects(*this);
     builtins::installText(*this);
+    builtins::installRegExp(*this);
 }
 
 } // namespace talon::js
