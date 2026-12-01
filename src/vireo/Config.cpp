@@ -55,6 +55,9 @@ restore_session = true
 # or a number such as 1.5 or 2.
 scale = auto
 
+# Remember the pages you visit (~/.local/share/vireo/history); see Ctrl+H.
+history = true
+
 # Let sites store cookies (needed to stay logged in). Long-lived cookies
 # are kept in ~/.local/share/vireo/cookies.
 cookies = true
@@ -121,8 +124,8 @@ Config parseConfig(std::string_view text)
                 config.warnings.push_back("scale: expected auto or a number from 0.5 to 4");
             else
                 config.scale = n;
-        } else if (key == "restore_session" || key == "cookies") {
-            bool& flag = key == "cookies" ? config.cookies : config.restoreSession;
+        } else if (key == "restore_session" || key == "cookies" || key == "history") {
+            bool& flag = key == "cookies" ? config.cookies : key == "history" ? config.history : config.restoreSession;
             if (value == "true" || value == "yes" || value == "1")
                 flag = true;
             else if (value == "false" || value == "no" || value == "0")

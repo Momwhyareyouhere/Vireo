@@ -2,6 +2,7 @@
 #include <string>
 
 #include "Config.h"
+#include "Library.h"
 #include "Test.h"
 #include "UrlInput.h"
 #include "talon/Page.h"
@@ -99,6 +100,44 @@ int main()
     }
     expect("no matches", page->findText("falcon").empty());
     expect("empty query", page->findText("").empty());
+
+    // --- History and bookmarks ---
+    {
+        vireo::History history;
+        history.add({ 100, "https://example.com/", "Example Domain" });
+        history.add({ 200, "https://news.example/a", "Kestrel\tnews" });
+        history.add({ 300, "https://example.com/", "Example Domain" });
+        vireo::History loaded;
+        loaded.deserialize(history.serialize());
+        expectEqual("history round trip", loaded.visits().size(), size_t { 3 });
+        expectEqual("tabs in titles are cleaned", loaded.visits()[1].title, "Kestrel news");
+        auto found = loaded.search("example", 10);
+        expectEqual("one suggestion per URL", found.size(), size_t { 2 });
+        expectEqual("most visited first", found[0].url, "https://example.com/");
+        expectEqual("titles are searched", loaded.search("kestrel", 10).size(), size_t { 1 });
+        expectEqual("every word must match", loaded.search("kestrel domain", 10).size(), size_t { 0 });
+        expectEqual("case-insensitive", loaded.search("EXAMPLE dom", 10).size(), size_t { 1 });
+
+        vireo::Bookmarks bookmarks;
+        bookmarks.add({ "https://news.example/a", "News" });
+        bookmarks.add({ "https://rust-lang.org/", "Rust" });
+        bookmarks.add({ "https://news.example/a", "News again" });
+        expectEqual("bookmarks replace by URL", bookmarks.list().size(), size_t { 2 });
+        vireo::Bookmarks reloaded;
+        reloaded.deserialize(bookmarks.serialize());
+        expect("bookmark round trip", reloaded.contains("https://rust-lang.org/") && reloaded.list().back().title == "News again");
+        reloaded.remove("https://rust-lang.org/");
+        expect("remove", !reloaded.contains("https://rust-lang.org/"));
+
+        auto suggestions = vireo::suggest(bookmarks, loaded, "news", 5);
+        expect("bookmarks come first, without duplicates",
+               suggestions.size() == 1 && suggestions[0].bookmarked && suggestions[0].title == "News again");
+        expect("history page lists visits", vireo::historyPage(loaded, 400).find("Kestrel news") != std::string::npos);
+        expect("history page escapes", vireo::historyPage([] { vireo::History h; h.add({ 1, "https://x/", "<b>" }); return h; }(), 2).find("&lt;b&gt;") != std::string::npos);
+        expect("bookmarks page", vireo::bookmarksPage(bookmarks).find("https://rust-lang.org/") != std::string::npos);
+        expect("empty start page section", vireo::bookmarksSection({}).empty());
+        expect("history off", !vireo::parseConfig("history = no\n").history);
+    }
 
     return test::summary("browser");
 }

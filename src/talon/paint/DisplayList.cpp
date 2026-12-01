@@ -957,23 +957,27 @@ void drawImageItem(const DisplayItem& item, gfx::Canvas& canvas, float offsetX, 
         return;
     canvas.setClip(x0, y0, x1 - x0, y1 - y0);
 
+    // A tile as big as the box (a gradient) isn't repeated: at fractional
+    // positions a repeat would show a sliver of the next tile at the edge.
+    bool repeatX = item.repeatX && static_cast<float>(tw) < item.clipWidth - 1;
+    bool repeatY = item.repeatY && static_cast<float>(th) < item.clipHeight - 1;
     float startX = item.x + offsetX, startY = item.y + offsetY;
-    if (item.repeatX && startX > static_cast<float>(x0))
+    if (repeatX && startX > static_cast<float>(x0))
         startX -= std::ceil((startX - static_cast<float>(x0)) / static_cast<float>(tw)) * static_cast<float>(tw);
-    if (item.repeatY && startY > static_cast<float>(y0))
+    if (repeatY && startY > static_cast<float>(y0))
         startY -= std::ceil((startY - static_cast<float>(y0)) / static_cast<float>(th)) * static_cast<float>(th);
-    if (item.repeatX && startX + static_cast<float>(tw) < static_cast<float>(x0))
+    if (repeatX && startX + static_cast<float>(tw) < static_cast<float>(x0))
         startX += std::floor((static_cast<float>(x0) - startX) / static_cast<float>(tw)) * static_cast<float>(tw);
-    if (item.repeatY && startY + static_cast<float>(th) < static_cast<float>(y0))
+    if (repeatY && startY + static_cast<float>(th) < static_cast<float>(y0))
         startY += std::floor((static_cast<float>(y0) - startY) / static_cast<float>(th)) * static_cast<float>(th);
 
     for (float y = startY; y < static_cast<float>(y1); y += static_cast<float>(th)) {
         for (float x = startX; x < static_cast<float>(x1); x += static_cast<float>(tw)) {
             canvas.drawImage(*item.scaled, static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y)));
-            if (!item.repeatX)
+            if (!repeatX)
                 break;
         }
-        if (!item.repeatY)
+        if (!repeatY)
             break;
     }
     canvas.setClip(savedX0, savedY0, savedX1 - savedX0, savedY1 - savedY0);

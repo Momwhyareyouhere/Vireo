@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -14,7 +15,9 @@
 
 #include <SDL3/SDL.h>
 
+#include "talon/gfx/Path.h"
 #include "Config.h"
+#include "Library.h"
 #include "UrlInput.h"
 #include "talon/Page.h"
 #include "talon/gfx/Canvas.h"
@@ -309,6 +312,14 @@ public:
         m_canvas.setClip(d(x), d(y), d(x + w) - d(x), d(y + h) - d(y));
     }
     void resetClip() { m_canvas.resetClip(); }
+    void fillPolygon(const std::vector<talon::gfx::Point>& points, Color c)
+    {
+        talon::gfx::Path::Contour contour;
+        for (auto p : points)
+            contour.points.push_back({ p.x * m_scale, p.y * m_scale });
+        contour.closed = true;
+        talon::gfx::fillPolygons(m_canvas, { contour }, talon::gfx::FillRule::NonZero, c);
+    }
 
 private:
     talon::gfx::Canvas& m_canvas;
@@ -408,6 +419,21 @@ public:
         m_loadEvent = SDL_RegisterEvents(1);
         if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))
             m_cookies.deserialize(readFile(cookiesPath()));
+        m_keepLibrary = !std::getenv("VIREO_SNAPSHOT") || std::getenv("VIREO_SNAPSHOT_LIBRARY");
+        if (m_keepLibrary) {
+            m_bookmarks.deserialize(readFile(bookmarksPath()));
+            if (m_config.history) {
+                m_history.deserialize(readFile(historyPath()));
+                constexpr size_t kMaxVisits = 20000;
+                if (m_history.visits().size() > kMaxVisits) { // keep the newest half
+                    History kept;
+                    for (size_t i = m_history.visits().size() - kMaxVisits / 2; i < m_history.visits().size(); ++i)
+                        kept.add(m_history.visits()[i]);
+                    m_history = std::move(kept);
+                    writeFile(historyPath(), m_history.serialize());
+                }
+            }
+        }
 
         updateScale();
         int w = 0, h = 0;
@@ -615,9 +641,110 @@ private:
         return { static_cast<float>(m_ui.width()), static_cast<float>(std::max(1, pageHeight)) };
     }
 
-    std::unique_ptr<talon::Page> startPage(const talon::net::URL& url)
+    // about:home, about:history, about:bookmarks; nullptr for other URLs.
+    std::unique_ptr<talon::Page> builtinPage(const talon::net::URL& url)
     {
-        return talon::Page::fromResponse(htmlResponse(kStartPage, url), *m_fonts, viewport(), talon::Page::Subresources::None);
+        std::string address = url.serialize();
+        std::string html;
+        if (address == "about:home") {
+            html = kStartPage;
+            if (size_t at = html.find("<h2>Try</h2>"); at != std::string::npos)
+                html.insert(at, bookmarksSection(m_bookmarks));
+        } else if (address == "about:history?clear") {
+            m_history.clear();
+            if (m_keepLibrary)
+                writeFile(historyPath(), "");
+            html = historyPage(m_history, static_cast<int64_t>(std::time(nullptr)));
+        } else if (address == "about:history") {
+            html = historyPage(m_history, static_cast<int64_t>(std::time(nullptr)));
+        } else if (address == "about:bookmarks") {
+            html = bookmarksPage(m_bookmarks);
+        } else {
+            return nullptr;
+        }
+        return talon::Page::fromResponse(htmlResponse(html, url), *m_fonts, viewport(), talon::Page::Subresources::None);
+    }
+
+    bool bookmarkable(const Tab& t) const { return t.page && t.page->url().scheme() != "about"; }
+
+    void toggleBookmark()
+    {
+        Tab& t = tab();
+        if (!bookmarkable(t))
+            return;
+        std::string url = t.page->url().serialize();
+        if (m_bookmarks.contains(url)) {
+            m_bookmarks.remove(url);
+            t.status = "Bookmark removed";
+        } else {
+            m_bookmarks.add({ url, t.page->title() });
+            t.status = "Bookmarked";
+        }
+        if (m_keepLibrary)
+            writeFile(bookmarksPath(), m_bookmarks.serialize());
+        m_dirty = true;
+    }
+
+    // --- Address bar suggestions ----------------------------------------------
+
+    void updateSuggestions()
+    {
+        m_suggestionIndex = -1;
+        bool typing = m_focus == Focus::Address && !m_address.selectAll && !m_address.text.empty();
+        m_suggestions = typing ? suggest(m_bookmarks, m_history, m_address.text, 6) : std::vector<Suggestion> {};
+        m_dirty = true;
+    }
+
+    void openSuggestion(size_t index)
+    {
+        std::string url = m_suggestions[index].url;
+        m_suggestions.clear();
+        setFocus(Focus::Page);
+        navigate(tab(), url);
+    }
+
+    void drawSuggestions()
+    {
+        if (m_suggestions.empty())
+            return;
+        const Rect& f = m_addressField;
+        m_suggestionBox = { f.x, f.y + f.h + 2, f.w, kSuggestionHeight * static_cast<float>(m_suggestions.size()) + 2 };
+        const Rect& r = m_suggestionBox;
+        m_ui.fillRect(r.x, r.y, r.w, r.h, m_theme.border);
+        m_ui.fillRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2, m_theme.field);
+        const auto& titleFont = uiFont(14);
+        const auto& urlFont = uiFont(12);
+        for (size_t i = 0; i < m_suggestions.size(); ++i) {
+            const Suggestion& s = m_suggestions[i];
+            float y = r.y + 1 + kSuggestionHeight * static_cast<float>(i);
+            if (static_cast<int>(i) == m_suggestionIndex)
+                m_ui.fillRect(r.x + 1, y, r.w - 2, kSuggestionHeight, m_theme.selection);
+            float x = r.x + 12;
+            if (s.bookmarked) {
+                drawStar(x + 6, y + kSuggestionHeight / 2, 6, true);
+                x += 20;
+            }
+            drawText(s.title.empty() ? s.url : s.title, x, y + 17, r.w - (x - r.x) - 12, m_theme.text, titleFont);
+            drawText(s.url, x, y + 33, r.w - (x - r.x) - 12, m_theme.mutedText, urlFont);
+        }
+    }
+
+    void drawStar(float cx, float cy, float radius, bool filled)
+    {
+        std::vector<talon::gfx::Point> points;
+        for (int i = 0; i < 10; ++i) {
+            float angle = static_cast<float>(i) * 3.14159265f / 5 - 3.14159265f / 2;
+            float r = i % 2 == 0 ? radius : radius * 0.45f;
+            points.push_back({ cx + r * std::cos(angle), cy + r * std::sin(angle) });
+        }
+        if (filled) {
+            m_ui.fillPolygon(points, { 240, 180, 20, 255 });
+        } else {
+            for (size_t i = 0; i < points.size(); ++i) {
+                auto a = points[i], b = points[(i + 1) % points.size()];
+                m_ui.drawLine(a.x, a.y, b.x, b.y, 1.3f, m_theme.icon);
+            }
+        }
     }
 
     std::unique_ptr<talon::Page> errorPage(const talon::net::URL& url, const std::string& error)
@@ -655,8 +782,8 @@ private:
         retireJob(t);
         if (&t == &tab())
             closeSelect();
-        if (url.serialize() == "about:home") {
-            commitPage(t, startPage(url), nullptr, historyTarget);
+        if (auto page = builtinPage(url)) {
+            commitPage(t, std::move(page), nullptr, historyTarget);
             return;
         }
         auto job = std::make_shared<LoadJob>();
@@ -766,6 +893,12 @@ private:
         t.page = std::move(page);
         t.pageFonts = std::move(fonts);
         fit(t);
+        if (historyTarget < 0 && m_config.history && t.page->url().scheme() != "about") {
+            Visit visit { static_cast<int64_t>(std::time(nullptr)), t.page->url().serialize(), t.page->title() };
+            if (m_keepLibrary)
+                appendFile(historyPath(), History::line(visit));
+            m_history.add(std::move(visit));
+        }
         if (historyTarget < 0) {
             t.history.resize(static_cast<size_t>(t.historyIndex + 1));
             t.history.push_back(t.page->url());
@@ -878,6 +1011,8 @@ private:
         if (focus != Focus::Control && m_focus == Focus::Control && !m_tabs.empty() && tab().page)
             tab().page->blur();
         m_focus = focus;
+        if (focus != Focus::Address)
+            m_suggestions.clear();
         bool wantsText = focus == Focus::Address || focus == Focus::Find
             || (focus == Focus::Control && tab().page && tab().page->focusedControlTakesText());
         if (wantsText)
@@ -1112,6 +1247,7 @@ private:
         case SDL_EVENT_TEXT_INPUT:
             if (m_focus == Focus::Address) {
                 m_address.insert(event.text.text);
+                updateSuggestions();
                 m_dirty = true;
             } else if (m_focus == Focus::Find) {
                 m_find.insert(event.text.text);
@@ -1169,6 +1305,18 @@ private:
             focusAddress();
             return true;
         }
+        if (ctrl && key == SDLK_D) {
+            toggleBookmark();
+            return true;
+        }
+        if (ctrl && key == SDLK_H) {
+            openTab("about:history", true);
+            return true;
+        }
+        if (ctrl && shift && key == SDLK_O) {
+            openTab("about:bookmarks", true);
+            return true;
+        }
         if (ctrl && (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS)) {
             zoomBy(1);
             return true;
@@ -1206,14 +1354,27 @@ private:
         }
 
         if (m_focus == Focus::Address) {
-            if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
+            int n = static_cast<int>(m_suggestions.size());
+            if ((key == SDLK_RETURN || key == SDLK_KP_ENTER) && m_suggestionIndex >= 0 && m_suggestionIndex < n) {
+                openSuggestion(static_cast<size_t>(m_suggestionIndex));
+            } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER) {
                 std::string input = m_address.text;
                 setFocus(Focus::Page);
                 navigate(t, input);
+            } else if (key == SDLK_DOWN && n > 0) {
+                m_suggestionIndex = std::min(n - 1, m_suggestionIndex + 1);
+            } else if (key == SDLK_UP && n > 0) {
+                m_suggestionIndex = std::max(-1, m_suggestionIndex - 1);
             } else if (key == SDLK_ESCAPE) {
-                setFocus(Focus::Page);
+                if (!m_suggestions.empty())
+                    m_suggestions.clear();
+                else
+                    setFocus(Focus::Page);
             } else {
+                std::string before = m_address.text;
                 m_address.key(key, ctrl);
+                if (m_address.text != before)
+                    updateSuggestions();
             }
             m_dirty = true;
             return true;
@@ -1395,6 +1556,17 @@ private:
             return true;
         }
 
+        if (!m_suggestions.empty()) {
+            if (button == SDL_BUTTON_LEFT && m_suggestionBox.contains(x, y)) {
+                auto index = static_cast<size_t>((y - m_suggestionBox.y - 1) / kSuggestionHeight);
+                if (index < m_suggestions.size())
+                    openSuggestion(index);
+                return true;
+            }
+            if (!m_addressField.contains(x, y))
+                m_suggestions.clear();
+        }
+
         // Tab strip: click selects, middle-click or the x closes, + opens.
         if (y < kTabStripHeight) {
             for (size_t i = 0; i < m_tabRects.size(); ++i) {
@@ -1428,6 +1600,8 @@ private:
                 goForward(t);
             else if (m_reloadButton.contains(x, y))
                 t.loading() ? stopLoading(t) : reload(t);
+            else if (m_starButton.contains(x, y))
+                toggleBookmark();
             else if (m_addressField.contains(x, y))
                 focusAddress();
             return true;
@@ -1543,6 +1717,7 @@ private:
         drawToolbar();
         if (m_findOpen)
             drawFindBar();
+        drawSuggestions();
 
         SDL_UpdateTexture(m_texture, nullptr, m_canvas.pixels(), m_canvas.width() * 4);
         SDL_RenderClear(m_renderer);
@@ -1688,11 +1863,19 @@ private:
         TextField shown;
         shown.text = displayUrl();
         drawField(m_addressField, editing ? m_address : shown, editing, "Search or enter address");
+        float right = m_addressField.x + m_addressField.w - 4;
+        m_starButton = {};
+        if (bookmarkable(t) && !editing) {
+            m_starButton = { right - 26, m_addressField.y + 3, 26, m_addressField.h - 6 };
+            m_ui.fillRect(m_starButton.x, m_starButton.y, m_starButton.w, m_starButton.h, m_theme.field);
+            drawStar(m_starButton.x + 13, m_starButton.y + m_starButton.h / 2 + 1, 8, m_bookmarks.contains(t.page->url().serialize()));
+            right -= 28;
+        }
         if (std::abs(t.zoom - 1) > 0.001f) {
             const auto& font = uiFont(12);
             std::string label = std::to_string(static_cast<int>(std::lround(t.zoom * 100))) + "%";
             float w = font.measure(label) + 12;
-            float lx = m_addressField.x + m_addressField.w - w - 4, ly = m_addressField.y + 5;
+            float lx = right - w, ly = m_addressField.y + 5;
             m_ui.fillRect(lx, ly, w, m_addressField.h - 10, m_theme.tab);
             font.draw(m_ui, label, lx + 6, ly + 14, m_theme.mutedText);
         }
@@ -1772,7 +1955,9 @@ private:
     // VIREO_SNAPSHOT_TYPE=text types into the first text field;
     // VIREO_SNAPSHOT_DRAG=x1,y1,x2,y2 drags out a text selection, and
     // VIREO_SNAPSHOT_COPY=file saves the selected text; VIREO_SNAPSHOT_ZOOM=n
-    // zooms n steps in (or out, if negative).
+    // zooms n steps in (or out, if negative); VIREO_SNAPSHOT_ADDRESS=text types
+    // into the address bar; VIREO_SNAPSHOT_LIBRARY=1 uses the history and
+    // bookmark files (point XDG_DATA_HOME somewhere safe).
 
     bool snapshotReady()
     {
@@ -1799,6 +1984,15 @@ private:
             m_snapshotZoomDone = true; // zoom steps: "2" = two steps in, "-1" = one out
             for (int steps = std::atoi(zoom), i = 0; i < std::abs(steps); ++i)
                 zoomBy(steps > 0 ? 1 : -1);
+        }
+        if (const char* typed = std::getenv("VIREO_SNAPSHOT_ADDRESS"); typed && !m_snapshotAddressDone) {
+            m_snapshotAddressDone = true; // type into the address bar (suggestions)
+            focusAddress();
+            m_address.selectAll = false;
+            m_address.text.clear();
+            m_address.caret = 0;
+            m_address.insert(typed);
+            updateSuggestions();
         }
         if (const char* drag = std::getenv("VIREO_SNAPSHOT_DRAG"); drag && !m_snapshotDragDone) {
             // "x1,y1,x2,y2" in window pixels: press, move and release the mouse
@@ -1851,12 +2045,21 @@ private:
     bool m_findOpen = false;
     bool m_findDirty = false;
     std::vector<talon::Page::TextMatch> m_matches;
+    History m_history;
+    Bookmarks m_bookmarks;
+    bool m_keepLibrary = false;        // read and write the history/bookmark files
+    std::vector<Suggestion> m_suggestions; // under the address bar while typing
+    int m_suggestionIndex = -1;
+    Rect m_suggestionBox;
+    Rect m_starButton;
+    static constexpr float kSuggestionHeight = 40;
     bool m_selecting = false; // dragging out a text selection
     talon::Page::TextPosition m_selectionAnchor;
     int m_matchIndex = -1;
     bool m_snapshotFindDone = false;
     bool m_snapshotDragDone = false;
     bool m_snapshotZoomDone = false;
+    bool m_snapshotAddressDone = false;
     bool m_snapshotTypeDone = false;
 
     std::string m_hoverLink;
