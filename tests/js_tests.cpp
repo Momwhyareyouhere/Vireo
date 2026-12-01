@@ -250,6 +250,80 @@ int main()
     check(realm, "new RegExp('(')", "ERROR SyntaxError: Invalid regular expression: /(/: Missing ')' (test:1)");
     check(realm, "'tel: 555'.replace(/\\D/g, '')", "'555'");
 
+    // --- Promises, async/await, generators ---
+    run(realm, "var order = []; Promise.resolve(1).then(v => order.push('then ' + v)); order.push('sync');");
+    check(realm, "order", "[ 'sync', 'then 1' ]");
+    run(realm, "var chained; Promise.resolve(2).then(v => v * 10).then(v => { throw new Error('at ' + v) }).catch(e => e.message).finally(() => {}).then(m => chained = m)");
+    check(realm, "chained", "'at 20'");
+    run(realm, "var executorOut; new Promise((resolve, reject) => reject(new TypeError('nope'))).then(null, e => executorOut = e.name)");
+    check(realm, "executorOut", "'TypeError'");
+    run(realm, "var allOut; Promise.all([1, Promise.resolve(2), new Promise(r => r(3))]).then(v => allOut = v)");
+    check(realm, "allOut", "[ 1, 2, 3 ]");
+    run(realm, "var settled; Promise.allSettled([Promise.reject('x'), 1]).then(v => settled = v.map(s => s.status))");
+    check(realm, "settled", "[ 'rejected', 'fulfilled' ]");
+    run(realm, "var raced; Promise.race([new Promise(() => {}), Promise.resolve('fast')]).then(v => raced = v)");
+    check(realm, "raced", "'fast'");
+    run(realm, "var anyOut; Promise.any([Promise.reject(1), Promise.resolve('ok')]).then(v => anyOut = v)");
+    check(realm, "anyOut", "'ok'");
+    run(realm, "var thenable; Promise.resolve({ then(res) { res('from thenable') } }).then(v => thenable = v)");
+    check(realm, "thenable", "'from thenable'");
+    run(realm, "var micro = []; queueMicrotask(() => micro.push('micro')); micro.push('script')");
+    check(realm, "micro", "[ 'script', 'micro' ]");
+    run(realm,
+        "var asyncLog = [];"
+        "async function twice(x) { asyncLog.push('start ' + x); const a = await x; asyncLog.push('after await'); const b = await Promise.resolve(a * 2); return a + b }"
+        "twice(5).then(v => asyncLog.push('result ' + v)); asyncLog.push('sync after call')");
+    check(realm, "asyncLog", "[ 'start 5', 'sync after call', 'after await', 'result 15' ]");
+    run(realm, "var caught; (async () => { try { await Promise.reject(new Error('async boom')) } catch (e) { caught = e.message } })()");
+    check(realm, "caught", "'async boom'");
+    run(realm, "var rejectedAsync; (async () => { throw new RangeError('r') })().catch(e => rejectedAsync = e.name)");
+    check(realm, "rejectedAsync", "'RangeError'");
+    run(realm, "var loopTotal = 0; (async () => { for (let i = 1; i <= 100; i++) loopTotal += await i })()");
+    check(realm, "loopTotal", "5050");
+    run(realm, "var nested; const inner = async x => (await x) + 1; (async () => { nested = await inner(await inner(1)) })()");
+    check(realm, "nested", "3");
+    run(realm, "var methodOut; class Svc { async get() { return this.v } constructor() { this.v = 'm' } } new Svc().get().then(v => methodOut = v)");
+    check(realm, "methodOut", "'m'");
+    check(realm, "function* count() { let i = 0; while (i < 3) yield i++; return 'end' } [...count()]", "[ 0, 1, 2 ]");
+    check(realm, "function* echo() { const x = yield 'first'; yield 'got ' + x } const ge = echo(); [ge.next().value, ge.next('hi').value, ge.next().done]",
+          "[ 'first', 'got hi', true ]");
+    check(realm, "function* innerGen() { yield 1; yield 2 } function* outerGen() { yield 0; yield* innerGen(); yield 3 } [...outerGen()]", "[ 0, 1, 2, 3 ]");
+    check(realm, "function* gen2() { try { yield 1 } catch (e) { yield 'caught ' + e } } const g2 = gen2(); g2.next(); g2.throw('err').value", "'caught err'");
+    check(realm, "function* gen3() { yield 1; yield 2 } const g3 = gen3(); g3.next(); [g3.return(9), g3.next()]",
+          "[ { value: 9, done: true }, { value: undefined, done: true } ]");
+    check(realm, "const fibs = { *[Symbol.iterator]() { let [a, b] = [0, 1]; for (;;) { yield a; [a, b] = [b, a + b] } } }; const firstFibs = []; for (const f of fibs) { if (f > 20) break; firstFibs.push(f) } firstFibs",
+          "[ 0, 1, 1, 2, 3, 5, 8, 13 ]");
+    check(realm, "class Tree { constructor(...v) { this.v = v } *[Symbol.iterator]() { yield* this.v } } Array.from(new Tree(1, 2))", "[ 1, 2 ]");
+    {
+        // A paused async function keeps what it holds across a collection.
+        run(realm, "var resumeLater; var keptResult; (async () => { const kept = [{ deep: 'value' }]; await new Promise(r => resumeLater = r); keptResult = kept[0].deep })()");
+        for (int i = 0; i < 3; ++i) {
+            run(realm, "for (let i = 0; i < 2000; i++) ({ junk: [i] })");
+            realm.collectGarbage();
+        }
+        run(realm, "resumeLater()");
+        check(realm, "keptResult", "'value'");
+        run(realm, "var argKept; async function holdArgs(a, b) { await null; argKept = a.x + b.x } holdArgs({ x: 1 }, { x: 2 })");
+        realm.collectGarbage();
+        run(realm, "0");
+        check(realm, "argKept", "3");
+        // Never-resumed coroutines are freed (their stacks unwound).
+        run(realm, "for (let i = 0; i < 200; i++) (async () => { await new Promise(() => {}) })()");
+        size_t heapBefore = realm.heapSize();
+        realm.collectGarbage();
+        expect("abandoned async functions are collected", realm.heapSize() < heapBefore);
+    }
+    {
+        std::string errors;
+        js::Realm unhandled;
+        unhandled.console = [&](std::string_view level, std::string_view text) {
+            if (level == "error")
+                errors += std::string(text);
+        };
+        unhandled.evaluate("Promise.reject(new Error('nobody listens'))", "u");
+        expect("unhandled rejections are reported", errors.find("Uncaught (in promise)") != std::string::npos && errors.find("nobody listens") != std::string::npos);
+    }
+
     // --- Errors and limits ---
     check(realm, "function deep() { return deep() } try { deep() } catch (e) { e instanceof RangeError }", "true");
     check(realm, "let x = ", "ERROR SyntaxError: unexpected end of input (test:1)");

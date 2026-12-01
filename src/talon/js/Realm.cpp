@@ -6,6 +6,10 @@
 
 #include "talon/js/Realm.h"
 
+#include <unordered_set>
+
+#include "talon/js/Promise.h"
+
 namespace talon::js {
 
 namespace {
@@ -64,10 +68,30 @@ void Realm::collectGarbage()
         root(o);
     for (Object* o : errorConstructors)
         root(o);
+    root(generatorPrototype);
     for (Object* o : roots)
         root(o);
     if (traceRoots)
         traceRoots(stack);
+    for (const Microtask& task : m_microtasks) {
+        for (const Value& v : task.roots)
+            if (v.isObject())
+                stack.push_back(v.asObject());
+    }
+    for (PromiseObject* p : pendingRejections)
+        root(p);
+    for (RootedValues* r = m_rooted; r; r = r->m_next) {
+        for (const Value& v : r->values)
+            if (v.isObject())
+                stack.push_back(v.asObject());
+    }
+    // Paused coroutines hold pointers on their stacks: those are scanned
+    // against the set of heap objects.
+    std::unordered_set<const void*> heapObjects;
+    heapObjects.reserve(m_heap.size());
+    for (const auto& o : m_heap)
+        heapObjects.insert(o.get());
+    setConservativeHeap(&heapObjects);
 
     while (!stack.empty()) {
         Object* o = stack.back();
@@ -77,7 +101,20 @@ void Realm::collectGarbage()
         o->marked = true;
         o->trace(stack);
     }
-    std::erase_if(m_heap, [](const std::unique_ptr<Object>& o) { return !o->marked; });
+    setConservativeHeap(nullptr);
+    // Destroying an unreachable paused coroutine unwinds its stack; that
+    // must not see half-destroyed neighbours, so collect them first.
+    std::vector<std::unique_ptr<Object>> dead;
+    for (auto& o : m_heap) {
+        if (!o->marked)
+            dead.push_back(std::move(o));
+    }
+    std::erase_if(m_heap, [](const std::unique_ptr<Object>& o) { return !o; });
+    for (auto& o : dead) {
+        if (dynamic_cast<CoroutineObject*>(o.get()))
+            o.reset();
+    }
+    dead.clear();
     for (auto& o : m_heap)
         o->marked = false;
     m_allocatedSinceCollect = 0;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <deque>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -16,6 +17,27 @@
 namespace talon::js {
 
 enum class ErrorType { Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };
+
+class CoroutineObject;
+class PromiseObject;
+
+// Values the interpreter holds in a C++ vector while evaluating (call
+// arguments, array literals...). A paused async function keeps them alive
+// across `await`, so the garbage collector must see them.
+class RootedValues {
+public:
+    explicit RootedValues(Realm& realm);
+    ~RootedValues();
+    RootedValues(const RootedValues&) = delete;
+    RootedValues& operator=(const RootedValues&) = delete;
+    std::vector<Value> values;
+
+private:
+    friend class Realm;
+    Realm& m_realm;
+    RootedValues* m_prev = nullptr;
+    RootedValues* m_next = nullptr;
+};
 
 // One JavaScript world: a global object, the built-ins, and a heap of
 // objects. Not thread-safe; a page uses one realm on one thread.
@@ -110,6 +132,18 @@ public:
     // Stops long-running scripts (called in loops and calls).
     void checkInterrupt();
 
+    // --- Jobs ---
+    // Microtasks (promise reactions, queueMicrotask) run after each script
+    // and each task, until none are left.
+    void enqueueMicrotask(std::function<void()> job, std::vector<Value> jobRoots = {});
+    void runMicrotasks();
+    // Promises rejected with nobody listening are reported after the microtasks.
+    std::vector<PromiseObject*> pendingRejections;
+    // The async function or generator body running now (nullptr if none).
+    CoroutineObject* currentCoroutine = nullptr;
+    // Starts a task from outside (an event, a timer): resets the time limit.
+    void beginTask();
+
     // --- Built-in prototypes and constructors ---
     Object* global = nullptr;
     Object* objectPrototype = nullptr;
@@ -127,6 +161,7 @@ public:
     Object* datePrototype = nullptr;
     Object* regexpPrototype = nullptr;
     Object* promisePrototype = nullptr;
+    Object* generatorPrototype = nullptr;
     Object* errorPrototypes[7] = {};
     Object* errorConstructors[7] = {};
 
@@ -140,7 +175,15 @@ public:
     std::vector<std::shared_ptr<const Program>> programs; // scripts run so far (their functions point into them)
 
 private:
+    friend class RootedValues;
     void installBuiltins();
+    struct Microtask {
+        std::function<void()> run;
+        std::vector<Value> roots;
+    };
+    std::deque<Microtask> m_microtasks;
+    bool m_runningMicrotasks = false;
+    RootedValues* m_rooted = nullptr;
     std::vector<std::unique_ptr<Object>> m_heap;
     size_t m_allocatedSinceCollect = 0;
     size_t m_symbolCounter = 0;

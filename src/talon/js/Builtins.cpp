@@ -1234,6 +1234,7 @@ void Realm::installBuiltins()
     datePrototype = make<Object>(Class::Object, objectPrototype);
     regexpPrototype = make<Object>(Class::Object, objectPrototype);
     promisePrototype = make<Object>(Class::Object, objectPrototype);
+    generatorPrototype = make<Object>(Class::Object, iteratorPrototype);
     global = make<Object>(Class::Object, objectPrototype);
     globalScope = make<Environment>(nullptr);
 
@@ -1246,6 +1247,7 @@ void Realm::installBuiltins()
     builtins::installObjects(*this);
     builtins::installText(*this);
     builtins::installRegExp(*this);
+    builtins::installPromises(*this);
 }
 
 } // namespace talon::js

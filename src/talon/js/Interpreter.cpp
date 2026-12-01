@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "talon/js/Parser.h"
+#include "talon/js/Promise.h"
 #include "talon/js/Realm.h"
 
 namespace talon::js {
@@ -72,7 +73,9 @@ private:
     Value evalTemplate(const Node* n, Environment* env);
     Value evalTagged(const Node* n, Environment* env);
     Value evalUnary(const Node* n, Environment* env);
-    std::vector<Value> evalArguments(const std::vector<Node*>& args, Environment* env);
+    void evalArguments(const std::vector<Node*>& args, Environment* env, std::vector<Value>& out);
+    Value evalAwait(const Node* n, Environment* env);
+    Value evalYield(const Node* n, Environment* env);
     std::string memberKey(const Node* n, Environment* env);
     Value superBase(Environment* env);
 
@@ -303,6 +306,14 @@ Function* Interpreter::makeFunction(const Node* node, Environment* scope, const 
     m_realm.defineValue(f, "length", Value::number(length));
     m_realm.defineValue(f, "name", Value::string(name));
     bool isAsync = node->flag2, generator = node->kind != NodeKind::Arrow && node->flag;
+    if (generator) {
+        // Generator objects inherit from the function's prototype.
+        Object* prototype = m_realm.make<Object>(Class::Object, m_realm.generatorPrototype);
+        Property p;
+        p.value = Value::object(prototype);
+        p.enumerable = false;
+        f->properties.set("prototype", p);
+    }
     // Plain functions (not arrows, methods, async or generators) can be constructors.
     if (!f->arrow && !homeObject && !isAsync && !generator) {
         f->constructor = true;
@@ -352,7 +363,41 @@ Value callFunction(Realm& realm, Function* f, const Value& thisArg, std::span<co
         realm.throwError(ErrorType::TypeError, "Class constructor " + realm.toString(realm.get(Value::object(f), "name")) + " cannot be invoked without 'new'");
     if (realm.callDepth >= kMaxCallDepth)
         realm.throwError(ErrorType::RangeError, "Maximum call stack size exceeded");
+    if (realm.currentCoroutine) { // coroutine stacks are smaller: check the room left
+        char probe;
+        if (&probe < realm.currentCoroutine->stackLimit())
+            realm.throwError(ErrorType::RangeError, "Maximum call stack size exceeded");
+    }
     realm.checkInterrupt();
+
+    const Node* fnNode = f->node;
+    bool isAsync = fnNode && fnNode->flag2 && (fnNode->kind == NodeKind::Function || fnNode->kind == NodeKind::FunctionDecl || fnNode->kind == NodeKind::Arrow);
+    bool isGenerator = fnNode && fnNode->kind != NodeKind::Arrow && fnNode->flag;
+    if ((isAsync || isGenerator) && !finalThis) {
+        if (isAsync && isGenerator)
+            realm.throwError(ErrorType::SyntaxError, "async generators are not supported yet");
+        std::vector<Value> argsCopy(args.begin(), args.end());
+        Value self = thisArg;
+        Object* target = newTarget;
+        auto* co = realm.make<CoroutineObject>(realm, [&realm, f, self, argsCopy, target]() {
+            Value unusedThis;
+            return callFunction(realm, f, self, argsCopy, target, &unusedThis);
+        });
+        co->keep = argsCopy;
+        co->keep.push_back(self);
+        co->keep.push_back(Value::object(f));
+        if (isAsync) {
+            co->isAsync = true;
+            co->promise = newPromise(realm);
+            co->resume(Value::undefined(), CoroutineObject::Mode::Next);
+            co->settle();
+            return Value::object(co->promise);
+        }
+        Value proto = realm.get(Value::object(f), "prototype");
+        auto* generator = realm.make<GeneratorObject>(proto.isObject() ? proto.asObject() : realm.generatorPrototype);
+        generator->coroutine = co;
+        return Value::object(generator);
+    }
 
     struct Depth {
         Realm& r;
@@ -451,7 +496,8 @@ void Interpreter::bindPattern(const Node* pattern, const Value& value, Environme
     case NodeKind::ArrayPattern: {
         if (value.isNullish())
             m_realm.throwError(ErrorType::TypeError, m_realm.describe(value) + " is not iterable");
-        std::vector<Value> items;
+        RootedValues rooted(m_realm);
+        std::vector<Value>& items = rooted.values;
         size_t needed = pattern->list.size();
         bool hasRest = !pattern->list.empty() && pattern->list.back()->kind == NodeKind::Rest;
         m_realm.iterate(value, [&](const Value& v) {
@@ -883,9 +929,8 @@ Value Interpreter::evalMember(const Node* n, Environment* env, Value* baseOut)
     return m_realm.get(base, key);
 }
 
-std::vector<Value> Interpreter::evalArguments(const std::vector<Node*>& args, Environment* env)
+void Interpreter::evalArguments(const std::vector<Node*>& args, Environment* env, std::vector<Value>& out)
 {
-    std::vector<Value> out;
     out.reserve(args.size());
     for (const Node* a : args) {
         if (a->kind == NodeKind::Spread) {
@@ -897,7 +942,6 @@ std::vector<Value> Interpreter::evalArguments(const std::vector<Node*>& args, En
             out.push_back(eval(a, env));
         }
     }
-    return out;
 }
 
 Value Interpreter::evalCall(const Node* n, Environment* env)
@@ -908,8 +952,9 @@ Value Interpreter::evalCall(const Node* n, Environment* env)
         if (!scope || !scope->function)
             m_realm.throwError(ErrorType::SyntaxError, "'super' keyword unexpected here");
         Function* f = scope->function;
-        std::vector<Value> args = evalArguments(n->list, env);
-        Value instance = m_realm.construct(Value::object(f->proto), args, scope->newTarget ? scope->newTarget : f);
+        RootedValues args(m_realm);
+        evalArguments(n->list, env, args.values);
+        Value instance = m_realm.construct(Value::object(f->proto), args.values, scope->newTarget ? scope->newTarget : f);
         scope->thisValue = instance;
         initializeFields(f, instance);
         return Value::undefined();
@@ -923,7 +968,11 @@ Value Interpreter::evalCall(const Node* n, Environment* env)
     }
     if (n->flag2 && fn.isNullish())
         throw ShortCircuit {};
-    std::vector<Value> args = evalArguments(n->list, env);
+    RootedValues rooted(m_realm);
+    rooted.values.push_back(fn);
+    rooted.values.push_back(thisArg);
+    evalArguments(n->list, env, rooted.values);
+    std::span<const Value> args(rooted.values.data() + 2, rooted.values.size() - 2);
     if (!m_realm.isCallable(fn)) {
         std::string what = callee->kind == NodeKind::Identifier ? callee->text : callee->kind == NodeKind::Member && !callee->flag ? callee->b->text : "expression";
         m_realm.throwError(ErrorType::TypeError, what + " is not a function");
@@ -933,14 +982,17 @@ Value Interpreter::evalCall(const Node* n, Environment* env)
 
 Value Interpreter::evalNew(const Node* n, Environment* env)
 {
-    Value ctor = eval(n->a, env);
-    std::vector<Value> args = evalArguments(n->list, env);
-    return m_realm.construct(ctor, args);
+    RootedValues rooted(m_realm);
+    rooted.values.push_back(eval(n->a, env));
+    evalArguments(n->list, env, rooted.values);
+    Value ctor = rooted.values[0];
+    return m_realm.construct(ctor, std::span<const Value>(rooted.values.data() + 1, rooted.values.size() - 1));
 }
 
 Value Interpreter::evalArray(const Node* n, Environment* env)
 {
-    std::vector<Value> items;
+    RootedValues rooted(m_realm);
+    std::vector<Value>& items = rooted.values;
     items.reserve(n->list.size());
     for (const Node* e : n->list) {
         if (e->kind == NodeKind::Hole) {
@@ -954,7 +1006,7 @@ Value Interpreter::evalArray(const Node* n, Environment* env)
             items.push_back(eval(e, env));
         }
     }
-    return Value::object(m_realm.newArray(std::move(items)));
+    return Value::object(m_realm.newArray(items));
 }
 
 Value Interpreter::evalObject(const Node* n, Environment* env)
@@ -1119,10 +1171,13 @@ Value Interpreter::evalTemplate(const Node* n, Environment* env)
 
 Value Interpreter::evalTagged(const Node* n, Environment* env)
 {
+    RootedValues rooted(m_realm);
     Value thisArg;
     Value tag = n->a->kind == NodeKind::Member ? evalMember(n->a, env, &thisArg) : eval(n->a, env);
+    rooted.values = { tag, thisArg };
     std::vector<Value> strings;
-    std::vector<Value> args;
+    std::vector<Value>& args = rooted.values;
+    args.clear();
     for (size_t i = 0; i < n->b->list.size(); ++i) {
         if (i % 2 == 0)
             strings.push_back(Value::string(n->b->list[i]->text));
@@ -1132,7 +1187,49 @@ Value Interpreter::evalTagged(const Node* n, Environment* env)
     Object* stringsArray = m_realm.newArray(strings);
     m_realm.defineValue(stringsArray, "raw", Value::object(m_realm.newArray(strings)));
     args.insert(args.begin(), Value::object(stringsArray));
-    return m_realm.call(tag, thisArg, args);
+    std::vector<Value> callArgs = args;
+    return m_realm.call(tag, thisArg, callArgs);
+}
+
+Value Interpreter::evalAwait(const Node* n, Environment* env)
+{
+    Value v = eval(n->a, env);
+    CoroutineObject* co = m_realm.currentCoroutine;
+    if (!co || !co->isAsync) {
+        // Not in an async function body (can't wait): a settled promise
+        // gives its value; anything else is itself.
+        if (v.isObject()) {
+            if (auto* p = dynamic_cast<PromiseObject*>(v.asObject())) {
+                if (p->state == PromiseObject::State::Fulfilled)
+                    return p->result;
+                if (p->state == PromiseObject::State::Rejected)
+                    throw ThrowException { p->result };
+            }
+        }
+        return v;
+    }
+    PromiseObject* promise = toPromise(m_realm, v);
+    whenSettled(m_realm, promise, [co](Realm&, bool fulfilled, const Value& result) {
+        co->resume(result, fulfilled ? CoroutineObject::Mode::Next : CoroutineObject::Mode::Throw);
+        co->settle();
+    }, Value::object(co));
+    return co->suspend(Value::undefined());
+}
+
+Value Interpreter::evalYield(const Node* n, Environment* env)
+{
+    CoroutineObject* co = m_realm.currentCoroutine;
+    if (!co || co->isAsync)
+        m_realm.throwError(ErrorType::SyntaxError, "yield outside a generator");
+    Value v = n->a ? eval(n->a, env) : Value::undefined();
+    if (!n->flag)
+        return co->suspend(v);
+    // yield*: hand over every value of the inner iterable.
+    m_realm.iterate(v, [&](const Value& item) {
+        co->suspend(item);
+        return true;
+    });
+    return Value::undefined();
 }
 
 Value Interpreter::evalUnary(const Node* n, Environment* env)
@@ -1422,10 +1519,10 @@ Value Interpreter::eval(const Node* n, Environment* env)
             v = eval(e, env);
         return v;
     }
-    case NodeKind::Await: // until async functions arrive: the value itself
-        return eval(n->a, env);
+    case NodeKind::Await:
+        return evalAwait(n, env);
     case NodeKind::Yield:
-        m_realm.throwError(ErrorType::SyntaxError, "generators are not supported yet");
+        return evalYield(n, env);
     case NodeKind::Super:
         return superBase(env);
     case NodeKind::Spread:
@@ -1482,6 +1579,10 @@ std::expected<Value, std::string> Realm::evaluate(std::string_view source, std::
         return std::unexpected("script stopped: it ran longer than " + std::to_string(timeLimit.count()) + " ms (" + name + ")");
     } catch (ShortCircuit&) {
         return Value::undefined();
+    }
+    if (outermost) {
+        runMicrotasks();
+        maybeCollectGarbage();
     }
     return completion;
 }
