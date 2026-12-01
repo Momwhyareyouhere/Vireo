@@ -1228,6 +1228,12 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     m_styled = m_resolver->resolve(*m_document);
     m_timings.style = millisecondsSince(start);
 
+    if (subresources != Subresources::None && !m_fontFaces.empty()) {
+        start = Clock::now();
+        loadFonts(options);
+        m_timings.fonts = millisecondsSince(start);
+    }
+
     start = Clock::now();
     m_images = std::make_unique<PageImages>(m_response.url);
     m_forms = std::make_unique<PageForms>(*m_document);
@@ -1254,7 +1260,9 @@ void Page::loadStylesheets(bool fetch, const net::LoadOptions& options)
     size_t next = 0;
     for (const auto& source : sources) {
         if (!source.url) {
-            m_resolver->addStylesheet(css::parseStylesheet(source.text));
+            auto sheet = css::parseStylesheet(source.text);
+            m_fontFaces.insert(m_fontFaces.end(), sheet.fontFaces.begin(), sheet.fontFaces.end());
+            m_resolver->addStylesheet(std::move(sheet));
             continue;
         }
         if (!fetch)
@@ -1272,7 +1280,64 @@ void Page::loadStylesheets(bool fetch, const net::LoadOptions& options)
             auto absolute = net::URL::parse(raw, &base);
             return absolute ? absolute->serialize() : std::string(raw);
         });
+        m_fontFaces.insert(m_fontFaces.end(), sheet.fontFaces.begin(), sheet.fontFaces.end());
         m_resolver->addStylesheet(std::move(sheet));
+    }
+}
+
+// Downloads the @font-face fonts the page's text uses and hands them to
+// the font provider, before the first layout.
+void Page::loadFonts(const net::LoadOptions& options)
+{
+    // Families named in some element's font-family.
+    std::unordered_set<std::string> used;
+    auto lower = [](std::string_view s) {
+        std::string out;
+        for (char c : s) {
+            if (c != '"' && c != '\'')
+                out += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        }
+        size_t start = out.find_first_not_of(' '), end = out.find_last_not_of(' ');
+        return start == std::string::npos ? std::string() : out.substr(start, end - start + 1);
+    };
+    std::unordered_set<std::string> seenValues;
+    auto walk = [&](auto& self, const css::StyledNode& node) -> void {
+        if (const std::string* families = node.style.get("font-family"); families && seenValues.insert(*families).second) {
+            std::string_view rest = *families;
+            while (!rest.empty()) {
+                size_t comma = rest.find(',');
+                used.insert(lower(rest.substr(0, comma)));
+                rest = comma == std::string_view::npos ? std::string_view {} : rest.substr(comma + 1);
+            }
+        }
+        for (const auto& child : node.children)
+            self(self, *child);
+    };
+    if (m_styled)
+        walk(walk, *m_styled);
+
+    constexpr size_t kMaxFonts = 24;
+    std::vector<const css::FontFace*> faces;
+    std::vector<net::URL> urls;
+    std::unordered_set<std::string> seenUrls;
+    for (const css::FontFace& face : m_fontFaces) {
+        if (faces.size() >= kMaxFonts || !face.coversLatin || !used.contains(lower(face.family)))
+            continue;
+        auto url = net::URL::parse(face.sources.front(), &m_response.url);
+        if (!url || !seenUrls.insert(url->serialize()).second)
+            continue;
+        faces.push_back(&face);
+        urls.push_back(*url);
+    }
+    auto responses = net::loadAll(urls, options);
+    for (size_t i = 0; i < faces.size(); ++i) {
+        if (options.stop.stop_requested() || !responses[i] || responses[i]->status >= 400)
+            continue;
+        const css::FontFace& face = *faces[i];
+        if (m_fonts.addWebFont(face.family, face.minWeight, face.maxWeight, face.italic, std::move(responses[i]->body)))
+            ++m_timings.fontCount;
+        else
+            std::cerr << "vireo: font " << urls[i].serialize() << ": not a font Vireo can read\n";
     }
 }
 

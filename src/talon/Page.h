@@ -28,8 +28,9 @@ public:
     using ImageMap = std::unordered_map<std::string, std::shared_ptr<const gfx::Image>>;
 
     struct Timings {
-        double load = 0, parse = 0, stylesheets = 0, style = 0, images = 0, layout = 0, paint = 0;
+        double load = 0, parse = 0, stylesheets = 0, style = 0, fonts = 0, images = 0, layout = 0, paint = 0;
         size_t imageCount = 0;
+        size_t fontCount = 0;
     };
 
     // Fetches `url` (following redirects) and builds the page.
@@ -139,6 +140,8 @@ private:
     Interaction activate(const dom::Element& control);
     void loadStylesheets(bool fetch, const net::LoadOptions& options);
     void collectImages();
+    void loadFonts(const net::LoadOptions& options);
+    std::vector<css::FontFace> m_fontFaces; // from every stylesheet
     void installImages(ImageMap images);
     void relayout();
 

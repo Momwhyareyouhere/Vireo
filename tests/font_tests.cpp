@@ -3,6 +3,10 @@
 // any reasonable font setup gets right.
 #include "Test.h"
 
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
 #include "talon/gfx/Canvas.h"
 #include "talon/layout/Font.h"
 
@@ -66,6 +70,27 @@ int main()
 
     // Web fonts
     expect("garbage isn't a font", !fonts->addWebFont("Junk", 100, 900, false, "not a font"));
+    // Any installed monospace font file, added as a "web font" under a new name.
+    std::string path;
+    if (FILE* pipe = popen("fc-match -f '%{file}' monospace", "r")) {
+        char buffer[512];
+        while (size_t n = fread(buffer, 1, sizeof buffer, pipe))
+            path.append(buffer, n);
+        pclose(pipe);
+    }
+    std::ifstream file(path, std::ios::binary);
+    std::stringstream bytes;
+    bytes << file.rdbuf();
+    if (!bytes.str().empty()) {
+        float before = fonts->font({ "TestWebFont, serif", 20, 400, false }).measure("iiiii");
+        expect("a font file is accepted", fonts->addWebFont("TestWebFont", 100, 900, false, bytes.str()));
+        float after = fonts->font({ "TestWebFont, serif", 20, 400, false }).measure("iiiii");
+        float mono = fonts->font({ "monospace", 20, 400, false }).measure("iiiii");
+        expect("the web font is used for its family", before != after && std::abs(after - mono) < 0.5f);
+        expect("other families are unaffected", fonts->font({ "serif", 20, 400, false }).measure("iiiii") == before);
+        expect("generic family first wins over a later web font",
+               fonts->font({ "serif, TestWebFont", 20, 400, false }).measure("iiiii") == before);
+    }
 
     return test::summary("font");
 }

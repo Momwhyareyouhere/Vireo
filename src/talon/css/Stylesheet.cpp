@@ -415,6 +415,90 @@ void specificityOf(const std::vector<SimpleSelector>& parts, uint32_t& ids, uint
     }
 }
 
+// @font-face { font-family: X; src: url(a.woff2) format("woff2"), ...;
+// font-weight: 100 900; font-style: italic; unicode-range: U+0000-00FF }
+std::optional<FontFace> parseFontFace(std::string_view block)
+{
+    FontFace face;
+    auto weight = [](std::string_view w) {
+        std::string v = lowercase(trim(w));
+        if (v == "bold")
+            return 700;
+        if (v == "normal" || v.empty())
+            return 400;
+        int n = 400;
+        std::from_chars(v.data(), v.data() + v.size(), n);
+        return std::clamp(n, 1, 1000);
+    };
+    for (const Declaration& d : parseDeclarations(block)) {
+        if (d.property == "font-family") {
+            std::string_view f = trim(d.value);
+            if (f.size() >= 2 && (f.front() == '"' || f.front() == '\''))
+                f = f.substr(1, f.size() - 2);
+            face.family = std::string(f);
+        } else if (d.property == "src") {
+            for (std::string_view source : splitTopLevel(d.value, ',')) {
+                std::string lower = lowercase(source);
+                if (lower.find("url(") == std::string::npos)
+                    continue; // local(): not used
+                size_t format = lower.find("format(");
+                if (format != std::string::npos) {
+                    std::string_view kind = std::string_view(lower).substr(format + 7);
+                    bool readable = (kind.find("woff") != std::string_view::npos || kind.find("truetype") != std::string_view::npos
+                                     || kind.find("opentype") != std::string_view::npos)
+                        && kind.find("embedded") == std::string_view::npos;
+                    if (!readable)
+                        continue; // embedded-opentype (EOT), svg
+                }
+                size_t start = lower.find("url(");
+                size_t close = findTopLevel(source, start + 4, ")");
+                if (close == std::string_view::npos)
+                    continue;
+                if (auto url = cssUrl(trim(source.substr(start, close - start + 1)))) {
+                    if (!lowercase(*url).ends_with(".eot") && !lowercase(*url).ends_with(".svg"))
+                        face.sources.push_back(*url);
+                }
+            }
+        } else if (d.property == "font-weight") {
+            std::vector<std::string_view> parts;
+            for (std::string_view part : splitTopLevel(trim(d.value), ' ')) {
+                if (!trim(part).empty())
+                    parts.push_back(trim(part));
+            }
+            if (!parts.empty()) {
+                face.minWeight = weight(parts[0]);
+                face.maxWeight = parts.size() > 1 ? weight(parts[1]) : face.minWeight;
+            }
+        } else if (d.property == "font-style") {
+            std::string v = lowercase(trim(d.value));
+            face.italic = v.starts_with("italic") || v.starts_with("oblique");
+        } else if (d.property == "unicode-range") {
+            // Does some range include 'a' (U+0061)?
+            face.coversLatin = false;
+            for (std::string_view range : splitTopLevel(d.value, ',')) {
+                std::string r = lowercase(trim(range));
+                if (!r.starts_with("u+"))
+                    continue;
+                r = r.substr(2);
+                uint32_t low = 0, high = 0;
+                size_t dash = r.find('-');
+                std::string first = r.substr(0, dash), second = dash == std::string::npos ? first : r.substr(dash + 1);
+                if (first.find('?') != std::string::npos) { // U+00??
+                    second = first;
+                    std::replace(first.begin(), first.end(), '?', '0');
+                    std::replace(second.begin(), second.end(), '?', 'f');
+                }
+                std::from_chars(first.data(), first.data() + first.size(), low, 16);
+                std::from_chars(second.data(), second.data() + second.size(), high, 16);
+                face.coversLatin = face.coversLatin || (low <= 0x61 && 0x61 <= high);
+            }
+        }
+    }
+    if (face.family.empty() || face.sources.empty())
+        return std::nullopt;
+    return face;
+}
+
 void parseRules(std::string_view css, int viewportWidth, Stylesheet& sheet)
 {
     size_t pos = 0;
@@ -464,6 +548,11 @@ void parseRules(std::string_view css, int viewportWidth, Stylesheet& sheet)
                     k = frameClose + 1;
                 }
                 sheet.finalKeyframes[std::string(animation)] = std::move(final);
+                continue;
+            }
+            if (name == "font-face") {
+                if (auto face = parseFontFace(block))
+                    sheet.fontFaces.push_back(std::move(*face));
                 continue;
             }
             bool include = (name == "media" && mediaApplies(prelude.substr(i), viewportWidth))
@@ -610,6 +699,10 @@ std::optional<std::string> cssUrl(std::string_view value)
 
 void rewriteUrls(Stylesheet& sheet, const std::function<std::string(std::string_view)>& resolve)
 {
+    for (FontFace& face : sheet.fontFaces) {
+        for (std::string& source : face.sources)
+            source = resolve(source);
+    }
     for (Rule& rule : sheet.rules) {
         for (Declaration& d : rule.declarations) {
             std::string& v = d.value;

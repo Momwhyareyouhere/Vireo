@@ -177,7 +177,7 @@ int main(int argc, char** argv)
     if (showTime) {
         const auto& t = page->timings();
         std::cerr << "load " << t.load << " ms, parse " << t.parse << " ms, stylesheets " << t.stylesheets
-                  << " ms, style " << t.style << " ms, images " << t.images << " ms (" << t.imageCount << " decoded), layout " << t.layout << " ms, display list " << t.paint
+                  << " ms, style " << t.style << " ms, fonts " << t.fonts << " ms (" << t.fontCount << "), images " << t.images << " ms (" << t.imageCount << " decoded), layout " << t.layout << " ms, display list " << t.paint
                   << " ms (" << response.body.size() << " bytes, " << page->encoding() << ")\n";
     }
     return 0;

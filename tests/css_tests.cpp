@@ -294,5 +294,26 @@ int main()
     expect("::before must be last", !css::parseSelector("p::before span").has_value() || generated("<p id=q><span>x</span></p>", "p::before span{content:'z'}", "q", "before") == "<none>");
     expectEqual("no ::before on images", generated("<img id=i>", "img::before{content:'x'}", "i", "before"), "<none>");
 
+    // --- @font-face ---
+    {
+        auto sheet = css::parseStylesheet(
+            "@font-face { font-family: 'Fira Sans'; font-weight: 300 800; font-style: italic;"
+            " src: url(a.eot) format('embedded-opentype'), url(a.woff2) format('woff2'), url(a.woff) format('woff'), local(Fira) }"
+            "@font-face { font-family: X; src: url(x.ttf); unicode-range: U+0400-045F }"
+            "@font-face { font-family: Y; src: url(y.ttf); unicode-range: U+00??, U+0131 }"
+            "p { color: red }");
+        expectEqual("font faces", sheet.fontFaces.size(), size_t { 3 });
+        expectEqual("rules still parse", sheet.rules.size(), size_t { 1 });
+        const auto& fira = sheet.fontFaces[0];
+        expectEqual("family", fira.family, "Fira Sans");
+        expectEqual("sources skip EOT and local()", fira.sources.size(), size_t { 2 });
+        expectEqual("first source", fira.sources[0], "a.woff2");
+        expect("weight range and style", fira.minWeight == 300 && fira.maxWeight == 800 && fira.italic);
+        expect("cyrillic-only face doesn't cover Latin", !sheet.fontFaces[1].coversLatin);
+        expect("U+00?? covers Latin", sheet.fontFaces[2].coversLatin);
+        css::rewriteUrls(sheet, [](std::string_view u) { return "https://x.example/" + std::string(u); });
+        expectEqual("font URLs are rewritten", sheet.fontFaces[0].sources[0], "https://x.example/a.woff2");
+    }
+
     return test::summary("css");
 }

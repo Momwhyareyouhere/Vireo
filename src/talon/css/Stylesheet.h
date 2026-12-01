@@ -44,8 +44,18 @@ struct Rule {
     std::vector<Declaration> declarations;
 };
 
+// An @font-face rule.
+struct FontFace {
+    std::string family;
+    std::vector<std::string> sources; // font file URLs in order of preference (formats Vireo can read)
+    int minWeight = 400, maxWeight = 400;
+    bool italic = false;
+    bool coversLatin = true; // unicode-range includes basic Latin letters
+};
+
 struct Stylesheet {
     std::vector<Rule> rules;
+    std::vector<FontFace> fontFaces;
     // @keyframes name -> declarations of its final keyframe ("to" / "100%").
     // Vireo doesn't run animations; it shows their end state.
     std::unordered_map<std::string, std::vector<Declaration>> finalKeyframes;
