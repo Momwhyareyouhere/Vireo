@@ -64,6 +64,9 @@ public:
     bool anonymous = false;                    // a wrapper box with no element (e.g. text in a flex container)
     bool outOfFlow = false;                    // position: absolute or fixed
     bool fixed = false;                        // position: fixed (stays put when scrolling)
+    // Min-/max-content widths, measured once per layout: nested tables
+    // measure their cells again and again otherwise (exponential).
+    float intrinsicCache[4] = { -1, -1, -1, -1 };
 
     Rect content;
     Edges margin, border, padding;

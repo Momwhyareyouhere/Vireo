@@ -895,7 +895,17 @@ float tableIntrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum);
 
 // Intrinsic widths: max-content (no wrapping) and min-content (every
 // possible line break taken, i.e. the longest word).
+float measureIntrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum, bool useOwnWidth);
+
 float intrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum, bool useOwnWidth = true)
+{
+    float& cached = box.intrinsicCache[(minimum ? 2 : 0) + (useOwnWidth ? 1 : 0)];
+    if (cached < 0)
+        cached = measureIntrinsicWidth(box, ctx, minimum, useOwnWidth);
+    return cached;
+}
+
+float measureIntrinsicWidth(LayoutBox& box, const Context& ctx, bool minimum, bool useOwnWidth)
 {
     if (box.kind == LayoutBox::Kind::InlineRun) {
         float widest = 0;
@@ -2543,7 +2553,14 @@ public:
             float height = rowY[static_cast<size_t>(cell.row + cell.rowSpan)] - rowY[static_cast<size_t>(cell.row)] - m_spacingY;
             float edges = c.margin.top + c.margin.bottom + c.border.top + c.border.bottom + c.padding.top + c.padding.bottom;
             float contentHeight = std::max(cell.naturalHeight, height - edges);
-            layoutCell(cell, spanWidth(cell), contentHeight);
+            // Laying the cell out again at the row's height only matters for
+            // children with percentage heights; otherwise just stretch it.
+            // (Re-laying out every cell doubles the work per nesting level:
+            // Wikipedia's navboxes nest tables ten deep.)
+            if (contentHeight > cell.naturalHeight + 0.01f && hasPercentHeightChild(c))
+                layoutCell(cell, spanWidth(cell), contentHeight);
+            else
+                c.content.height = contentHeight;
 
             std::string align = c.anonymous ? "middle" : prop(*c.style, "vertical-align");
             float free = contentHeight - cell.naturalHeight;
@@ -2736,6 +2753,18 @@ private:
             }
         }
         return columns;
+    }
+
+    static bool hasPercentHeightChild(const LayoutBox& cell)
+    {
+        for (const auto& child : cell.children) {
+            if (child->style && !child->anonymous) {
+                const std::string& h = prop(*child->style, "height");
+                if (h.find('%') != std::string::npos)
+                    return true;
+            }
+        }
+        return false;
     }
 
     void layoutCell(Cell& cell, float width, std::optional<float> contentHeight)
