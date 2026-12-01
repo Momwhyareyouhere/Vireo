@@ -10,6 +10,7 @@
 
 #include <zlib.h>
 
+#include "talon/net/Cache.h"
 #include "talon/net/Connection.h"
 #include "talon/net/Cookies.h"
 
@@ -434,6 +435,36 @@ std::expected<Response, std::string> fetchHttp(const Request& request, const Loa
     }
 }
 
+int64_t unixNow() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+
+// A GET through the cache: a fresh copy is used as is; a stale one is
+// revalidated (304 Not Modified means it's still good); new responses are
+// stored if their headers allow.
+std::expected<Response, std::string> fetchCached(const Request& request, const LoadOptions& options)
+{
+    HttpCache* cache = options.cache;
+    if (!cache || request.method != "GET" || !request.body.empty())
+        return fetchHttp(request, options);
+    auto cached = cache->lookup(request.url, unixNow());
+    if (cached && cached->fresh && !options.revalidate) {
+        return std::move(cached->response);
+    }
+    Request conditional = request;
+    if (cached)
+        HttpCache::addValidators(cached->response, conditional.headers);
+    auto response = fetchHttp(conditional, options);
+    if (!response)
+        return response;
+    if (response->status == 304 && cached) {
+        if (auto updated = cache->revalidated(request.url, *response, unixNow()))
+            return std::move(*updated);
+        return std::move(cached->response);
+    }
+    if (!response->diverted)
+        cache->store(*response, unixNow());
+    return response;
+}
+
 } // namespace
 
 std::expected<Response, std::string> load(const URL& url, const LoadOptions& options)
@@ -452,7 +483,7 @@ std::expected<Response, std::string> load(const Request& startRequest, const Loa
         const URL& url = request.url;
         std::expected<Response, std::string> response;
         if (url.scheme() == "http" || url.scheme() == "https")
-            response = fetchHttp(request, options);
+            response = fetchCached(request, options);
         else if (url.scheme() == "file")
             response = loadFile(url);
         else if (url.scheme() == "data")

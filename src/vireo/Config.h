@@ -19,6 +19,7 @@ struct Config {
     bool cookies = true;
     bool history = true; // remember visited pages
     std::string downloadDir; // empty: the system's Downloads folder
+    int cacheMegabytes = 100; // HTTP cache on disk; 0 turns it off
     float scale = 0; // UI and page scale for the screen; 0 = ask the system (auto)
 
     std::vector<std::string> warnings; // unknown keys and bad values, for the user
@@ -37,6 +38,9 @@ Config loadConfig();
 std::filesystem::path sessionPath();
 std::vector<std::string> loadSession();
 void saveSession(const std::vector<std::string>& urls);
+
+// The HTTP cache ($XDG_CACHE_HOME/vireo/http).
+std::filesystem::path httpCachePath();
 
 // Where cookies are kept between runs ($XDG_DATA_HOME/vireo/cookies).
 std::filesystem::path cookiesPath();

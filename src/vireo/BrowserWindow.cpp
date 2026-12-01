@@ -20,6 +20,7 @@
 
 #include "talon/gfx/Path.h"
 #include "Config.h"
+#include "talon/net/Cache.h"
 #include "Downloads.h"
 #include "Library.h"
 #include "UrlInput.h"
@@ -236,6 +237,8 @@ struct LoadJob {
     talon::net::Request request;
     talon::net::URL url; // request.url, for display
     int historyTarget = -1; // -1: push a new history entry
+    bool revalidate = false; // a reload: ask the server about the page even if cached
+    talon::net::HttpCache* cache = nullptr;
     std::mutex mutex;
     bool pageReady = false, committed = false;
     std::unique_ptr<talon::layout::FontProvider> fonts;
@@ -354,6 +357,8 @@ void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType
     talon::net::LoadOptions options;
     options.stop = stop;
     options.cookies = cookies;
+    options.cache = job.cache;
+    options.revalidate = job.revalidate;
 
     // FreeType isn't thread-safe, so every load gets its own fonts; the page
     // keeps using them on the window's thread afterwards.
@@ -367,6 +372,7 @@ void runLoadJob(LoadJob& job, talon::layout::Viewport viewport, Uint32 eventType
         return;
     }
     options.sink = nullptr;
+    options.revalidate = false; // a reload revalidates the page; its resources follow the usual rules
     if (stop.stop_requested()) {
         job.finished = true;
         return;
@@ -538,6 +544,8 @@ public:
         if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))
             m_cookies.deserialize(readFile(cookiesPath()));
         m_keepLibrary = !std::getenv("VIREO_SNAPSHOT") || std::getenv("VIREO_SNAPSHOT_LIBRARY");
+        if (m_config.cacheMegabytes > 0 && m_keepLibrary)
+            m_cache = std::make_unique<talon::net::HttpCache>(httpCachePath(), static_cast<uint64_t>(m_config.cacheMegabytes) * 1024 * 1024);
         if (m_keepLibrary) {
             m_bookmarks.deserialize(readFile(bookmarksPath()));
             if (m_config.history) {
@@ -1052,6 +1060,8 @@ private:
         job->request = request;
         job->url = url;
         job->historyTarget = historyTarget;
+        job->revalidate = m_reloading;
+        job->cache = m_cache.get();
         talon::layout::Viewport size = viewport();
         size.width /= t.zoom; // the page is laid out in CSS px
         size.height /= t.zoom;
@@ -1214,8 +1224,11 @@ private:
 
     void reload(Tab& t)
     {
-        if (t.page)
-            load(t, t.page->url(), t.historyIndex);
+        if (!t.page)
+            return;
+        m_reloading = true;
+        load(t, t.page->url(), t.historyIndex);
+        m_reloading = false;
     }
 
     void followLink(const talon::net::URL& url, bool inNewTab)
@@ -2386,6 +2399,8 @@ private:
 
     std::string m_hoverLink;
     talon::net::CookieJar m_cookies; // shared by all tabs' loads
+    std::unique_ptr<talon::net::HttpCache> m_cache; // shared too; null if turned off
+    bool m_reloading = false;
     SelectPopup m_select;
     bool m_selectOpen = false;
 

@@ -61,6 +61,7 @@ add_library(talon STATIC
     src/talon/net/Connection.cpp
     src/talon/net/Http.cpp
     src/talon/net/Loader.cpp
+    src/talon/net/Cache.cpp
     src/talon/net/Cookies.cpp
     src/talon/text/Encoding.cpp
     src/talon/css/Stylesheet.cpp

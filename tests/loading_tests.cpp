@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <filesystem>
+#include <map>
 #include <thread>
 
 #include <netinet/in.h>
@@ -13,6 +15,7 @@
 
 #include "Test.h"
 #include "talon/Page.h"
+#include "talon/net/Cache.h"
 #include "talon/net/Loader.h"
 
 using namespace talon;
@@ -163,6 +166,71 @@ public:
 
 private:
     int m_mode;
+    int m_fd = -1;
+    int m_port = 0;
+    std::jthread m_thread;
+};
+
+// Serves cacheable responses and counts requests per path.
+//   /fresh   max-age=3600
+//   /etag    no-cache + ETag: answers If-None-Match with 304
+//   /nostore no-store
+class CacheServer {
+public:
+    CacheServer()
+    {
+        m_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(m_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(m_fd, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(m_fd, 8);
+        socklen_t length = sizeof address;
+        ::getsockname(m_fd, reinterpret_cast<sockaddr*>(&address), &length);
+        m_port = ntohs(address.sin_port);
+        m_thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                int client = ::accept(m_fd, nullptr, nullptr);
+                if (client < 0)
+                    return;
+                std::string request;
+                char buffer[4096];
+                while (request.find("\r\n\r\n") == std::string::npos) {
+                    ssize_t n = ::recv(client, buffer, sizeof buffer, 0);
+                    if (n <= 0)
+                        break;
+                    request.append(buffer, static_cast<size_t>(n));
+                }
+                std::string path = request.substr(4, request.find(' ', 4) - 4);
+                ++hits[path];
+                std::string reply;
+                if (path == "/etag" && request.find("If-None-Match: \"v1\"") != std::string::npos) {
+                    ++notModified;
+                    reply = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+                } else {
+                    std::string cc = path == "/fresh" ? "max-age=3600" : path == "/etag" ? "no-cache" : "no-store";
+                    std::string body = "body of " + path;
+                    reply = "HTTP/1.1 200 OK\r\nCache-Control: " + cc + "\r\nETag: \"v1\"\r\nContent-Length: " + std::to_string(body.size())
+                        + "\r\nConnection: close\r\n\r\n" + body;
+                }
+                ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+                ::close(client);
+            }
+        });
+    }
+    ~CacheServer()
+    {
+        m_thread.request_stop();
+        ::shutdown(m_fd, SHUT_RDWR);
+        ::close(m_fd);
+    }
+    net::URL url(const std::string& path) const { return *net::URL::parse("http://127.0.0.1:" + std::to_string(m_port) + path); }
+    std::map<std::string, int> hits;
+    int notModified = 0;
+
+private:
     int m_fd = -1;
     int m_port = 0;
     std::jthread m_thread;
@@ -366,6 +434,58 @@ int main()
             dropOk = dropOk && r && r->status == 200;
         }
         expect("a silently closed connection is replaced", dropOk);
+    }
+
+    // --- HTTP cache ---
+    {
+        auto head = [](std::vector<std::pair<std::string, std::string>> headers) {
+            net::Response r;
+            r.status = 200;
+            for (auto& [n, v] : headers)
+                r.headers.add(n, v);
+            return r;
+        };
+        expectEqual("max-age", net::freshnessLifetime(head({ { "Cache-Control", "public, max-age=600" } })).value_or(-1), int64_t { 600 });
+        expect("no-store isn't stored", !net::freshnessLifetime(head({ { "Cache-Control", "no-store" }, { "ETag", "x" } })));
+        expectEqual("no-cache: stored, always revalidated", net::freshnessLifetime(head({ { "Cache-Control", "no-cache" }, { "ETag", "x" } })).value_or(-1), int64_t { 0 });
+        expectEqual("Expires - Date", net::freshnessLifetime(head({ { "Date", "Mon, 01 Dec 2025 10:00:00 GMT" }, { "Expires", "Mon, 01 Dec 2025 11:00:00 GMT" } })).value_or(-1), int64_t { 3600 });
+        expectEqual("heuristic: 10% since Last-Modified", net::freshnessLifetime(head({ { "Date", "Mon, 11 Dec 2025 00:00:00 GMT" }, { "Last-Modified", "Mon, 01 Dec 2025 00:00:00 GMT" } })).value_or(-1), int64_t { 86400 });
+        expect("Vary on cookies isn't stored", !net::freshnessLifetime(head({ { "Cache-Control", "max-age=60" }, { "Vary", "Cookie" } })));
+        expect("Vary: Accept-Encoding is fine", net::freshnessLifetime(head({ { "Cache-Control", "max-age=60" }, { "Vary", "Accept-Encoding" } })).has_value());
+        expect("nothing to gain", !net::freshnessLifetime(head({})));
+
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / ("vireo-cache-test-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        net::HttpCache cache(dir, 10 * 1024 * 1024);
+        CacheServer server;
+        net::LoadOptions options;
+        options.cache = &cache;
+        auto get = [&](const std::string& path) {
+            auto r = net::load(server.url(path), options);
+            return r ? r->body : "error: " + r.error();
+        };
+        expectEqual("fresh: first load", get("/fresh"), "body of /fresh");
+        expectEqual("fresh: from the cache", get("/fresh"), "body of /fresh");
+        expectEqual("fresh: the server was asked once", server.hits["/fresh"], 1);
+        options.revalidate = true;
+        get("/fresh");
+        options.revalidate = false;
+        expectEqual("reload asks again", server.hits["/fresh"], 2);
+
+        expectEqual("etag: first load", get("/etag"), "body of /etag");
+        expectEqual("etag: revalidated copy", get("/etag"), "body of /etag");
+        expect("etag: answered with 304", server.notModified == 1 && server.hits["/etag"] == 2);
+
+        get("/nostore");
+        get("/nostore");
+        expectEqual("no-store: always loaded", server.hits["/nostore"], 2);
+        expect("the cache has files", cache.size() > 0);
+
+        net::HttpCache tiny(dir, 1); // too small for anything
+        expect("tiny cache stores nothing new", !tiny.lookup(server.url("/other"), 0));
+        cache.clear();
+        expectEqual("cleared", cache.size(), uint64_t { 0 });
+        std::filesystem::remove_all(dir);
     }
 
     return test::summary("loading");

@@ -14,6 +14,7 @@
 namespace talon::net {
 
 class CookieJar;
+class HttpCache;
 
 // Takes a response body as it arrives instead of keeping it in memory
 // (downloads). Only offered final http(s) responses with a 2xx status.
@@ -34,6 +35,8 @@ struct LoadOptions {
     std::stop_token stop;          // request_stop() on its source cancels loading
     CookieJar* cookies = nullptr;  // sends and stores cookies when set
     BodySink* sink = nullptr;      // may take over the final response's body
+    HttpCache* cache = nullptr;    // GET responses come from / go to it when set
+    bool revalidate = false;       // ask the server even if the cached copy is fresh (reload)
 };
 
 // Loads an http:, https:, file: or data: URL, following redirects.

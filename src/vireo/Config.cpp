@@ -58,6 +58,10 @@ scale = auto
 # Remember the pages you visit (~/.local/share/vireo/history); see Ctrl+H.
 history = true
 
+# Disk space for the HTTP cache in MB (~/.cache/vireo/http), so pages you
+# come back to load faster and use less data. 0 turns it off.
+cache_size = 100
+
 # Where downloads go. Empty: your Downloads folder (XDG user dirs).
 download_dir =
 
@@ -118,6 +122,8 @@ Config parseConfig(std::string_view text)
             int step = static_cast<int>(config.scrollStep);
             integer(step, 1, 2000);
             config.scrollStep = static_cast<float>(step);
+        } else if (key == "cache_size") {
+            integer(config.cacheMegabytes, 0, 100000);
         } else if (key == "download_dir") {
             config.downloadDir = value;
         } else if (key == "scale") {
@@ -163,6 +169,8 @@ Config loadConfig()
         warning = path.string() + ": " + warning;
     return config;
 }
+
+std::filesystem::path httpCachePath() { return baseDirectory("XDG_CACHE_HOME", ".cache") / "http"; }
 
 std::filesystem::path cookiesPath() { return baseDirectory("XDG_DATA_HOME", ".local/share") / "cookies"; }
 
