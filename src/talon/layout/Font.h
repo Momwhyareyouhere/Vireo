@@ -29,6 +29,12 @@ public:
     // `letterSpacing` after every character and `wordSpacing` after spaces.
     virtual void draw(gfx::Canvas&, std::string_view /*utf8*/, float /*x*/, float /*baseline*/, gfx::Color,
                       float /*letterSpacing*/ = 0, float /*wordSpacing*/ = 0) const {}
+
+    // The byte offset in `utf8` of the character boundary nearest to `x`
+    // px from the start (for placing a caret or selecting text).
+    virtual size_t offsetAt(std::string_view utf8, float x) const;
+    // How far from the start the boundary at byte `offset` is, px.
+    virtual float xAt(std::string_view utf8, size_t offset) const { return measure(utf8.substr(0, offset)); }
 };
 
 // Finds and caches fonts. Layout only talks to this interface, so tests can
@@ -37,6 +43,14 @@ class FontProvider {
 public:
     virtual ~FontProvider() = default;
     virtual const Font& font(const FontDescription& description) = 0;
+
+    // A downloaded font (@font-face): TrueType, OpenType, WOFF or WOFF2
+    // bytes. Later font() calls naming `family` use it for text with a
+    // matching weight and style. False if the data isn't a usable font.
+    virtual bool addWebFont(const std::string& /*family*/, int /*minWeight*/, int /*maxWeight*/, bool /*italic*/, std::string /*data*/)
+    {
+        return false;
+    }
 };
 
 // Installed system fonts, found with fontconfig and measured with FreeType.

@@ -25,6 +25,7 @@ find_package(GIF REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
+pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
 
 add_library(talon STATIC
     src/talon/dom/Node.cpp
@@ -52,7 +53,7 @@ add_library(talon STATIC
 )
 target_include_directories(talon PUBLIC src)
 target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Freetype::Freetype Fontconfig::Fontconfig
-    PNG::PNG GIF::GIF PkgConfig::TURBOJPEG PkgConfig::WEBP)
+    PNG::PNG GIF::GIF PkgConfig::TURBOJPEG PkgConfig::WEBP PkgConfig::HARFBUZZ)
 target_compile_options(talon PRIVATE ${VIREO_WARNINGS})
 
 # ---------------------------------------------------------------------------
@@ -66,7 +67,7 @@ target_compile_options(vireo PRIVATE ${VIREO_WARNINGS})
 # Tests
 # ---------------------------------------------------------------------------
 enable_testing()
-foreach(name html_parser url http encoding css layout paint image loading svg cookie forms)
+foreach(name html_parser url http encoding css layout paint image loading svg cookie forms font)
     add_executable(${name}_tests tests/${name}_tests.cpp)
     target_link_libraries(${name}_tests PRIVATE talon)
     add_test(NAME ${name} COMMAND ${name}_tests)
