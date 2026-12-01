@@ -728,7 +728,7 @@ std::string formatPx(double px)
 }
 
 // Replaces var(--name, fallback) with custom property values.
-std::string substituteVariables(std::string_view value, const PropertyMap* variables, int depth = 0)
+std::string substituteVariables(std::string_view value, const VariableScope* variables, int depth = 0)
 {
     std::string out;
     size_t pos = 0;
@@ -755,9 +755,8 @@ std::string substituteVariables(std::string_view value, const PropertyMap* varia
         name.erase(std::remove_if(name.begin(), name.end(), isWhitespace), name.end());
 
         std::string replacement;
-        auto it = variables ? variables->find(name) : PropertyMap::const_iterator {};
-        if (variables && it != variables->end())
-            replacement = it->second;
+        if (const std::string* found = variables ? variables->find(name) : nullptr)
+            replacement = *found;
         else if (comma != std::string_view::npos)
             replacement = std::string(inside.substr(comma + 1));
         out += substituteVariables(replacement, variables, depth + 1);
@@ -872,6 +871,16 @@ std::vector<Declaration> presentationalHints(const Element& e)
     return hints;
 }
 
+// FNV-1a of a kind marker ('t' tag, '#' id, '.' class) and a name.
+uint32_t selectorHash(char kind, std::string_view name)
+{
+    uint32_t h = 2166136261u;
+    h = (h ^ static_cast<unsigned char>(kind)) * 16777619u;
+    for (char c : name)
+        h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
+    return h;
+}
+
 bool matches(const Selector& selector, const Element& element)
 {
     return !selector.compounds.empty() && matchesFrom(selector, selector.compounds.size() - 1, element);
@@ -903,6 +912,23 @@ void StyleResolver::index(const Rule& rule, Origin origin)
                 m_hoverCompounds.push_back(&compound);
         }
         Entry entry { &selector, &rule, origin, order };
+        // Compounds reached only through child/descendant combinators are
+        // ancestors: their tag, id and classes must be in the ancestor filter.
+        for (size_t i = selector.compounds.size() - 1; i > 0 && entry.ancestorHashCount < entry.ancestorHashes.size(); --i) {
+            Combinator c = selector.compounds[i].combinator;
+            if (c != Combinator::Child && c != Combinator::Descendant)
+                break;
+            for (const SimpleSelector& part : selector.compounds[i - 1].parts) {
+                if (entry.ancestorHashCount >= entry.ancestorHashes.size())
+                    break;
+                if (part.type == SimpleSelector::Type::Id)
+                    entry.ancestorHashes[entry.ancestorHashCount++] = selectorHash('#', part.name);
+                else if (part.type == SimpleSelector::Type::Class)
+                    entry.ancestorHashes[entry.ancestorHashCount++] = selectorHash('.', part.name);
+                else if (part.type == SimpleSelector::Type::Tag && part.name != "*")
+                    entry.ancestorHashes[entry.ancestorHashCount++] = selectorHash('t', part.name);
+            }
+        }
         const auto& rightmost = selector.compounds.back().parts;
         auto find = [&](SimpleSelector::Type type) {
             return std::find_if(rightmost.begin(), rightmost.end(), [&](const auto& s) { return s.type == type; });
@@ -956,6 +982,13 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
 
     auto consider = [&](const std::vector<Entry>& entries) {
         for (const Entry& entry : entries) {
+            if (m_filter) { // quick "no" for descendant selectors
+                bool possible = true;
+                for (uint8_t k = 0; k < entry.ancestorHashCount && possible; ++k)
+                    possible = m_filter->mayContain(entry.ancestorHashes[k]);
+                if (!possible)
+                    continue;
+            }
             const std::string& entryPseudo = entry.selector->pseudoElement;
             if (entryPseudo != pseudo) {
                 // While styling the element itself, note which ::before /
@@ -1011,13 +1044,15 @@ ComputedStyle StyleResolver::computeStyle(const Element& element, const Computed
             return a.specificity < b.specificity;
         return a.order < b.order;
     });
-    std::shared_ptr<PropertyMap> ownVariables;
+    std::shared_ptr<VariableScope> ownVariables;
     for (const Match& m : found) {
         const std::string& name = m.declaration->property;
         if (name.starts_with("--")) {
-            if (!ownVariables) // copy-on-write: only elements that define variables pay for a copy
-                ownVariables = computed.variables ? std::make_shared<PropertyMap>(*computed.variables) : std::make_shared<PropertyMap>();
-            (*ownVariables)[name] = m.declaration->value;
+            if (!ownVariables) { // a new layer holding just this element's variables
+                ownVariables = std::make_shared<VariableScope>();
+                ownVariables->parent = computed.variables;
+            }
+            ownVariables->own[name] = m.declaration->value;
         } else {
             applyDeclaration(style, parent, name, m.declaration->value);
         }
@@ -1173,6 +1208,15 @@ std::unique_ptr<StyledNode> StyleResolver::generate(const Element& element, cons
     return styled;
 }
 
+void StyleResolver::AncestorFilter::element(const dom::Element& e, int delta)
+{
+    add(selectorHash('t', e.tagName()), delta);
+    if (const std::string* id = e.getAttribute("id"))
+        add(selectorHash('#', *id), delta);
+    for (const std::string& c : e.classList())
+        add(selectorHash('.', c), delta);
+}
+
 std::unique_ptr<StyledNode> StyleResolver::build(const dom::Node& node, const ComputedStyle* parent) const
 {
     auto styled = std::make_unique<StyledNode>();
@@ -1192,6 +1236,9 @@ std::unique_ptr<StyledNode> StyleResolver::build(const dom::Node& node, const Co
         }
     }
 
+    // The children's ancestors now include this element.
+    if (m_filter && node.isElement())
+        m_filter->element(static_cast<const Element&>(node), 1);
     for (const auto& child : node.children()) {
         if (child->isElement()) {
             if (auto c = build(*child, &styled->style))
@@ -1202,6 +1249,8 @@ std::unique_ptr<StyledNode> StyleResolver::build(const dom::Node& node, const Co
             styled->children.push_back(std::move(text));
         }
     }
+    if (m_filter && node.isElement())
+        m_filter->element(static_cast<const Element&>(node), -1);
     if (pseudo.after) {
         if (auto after = generate(static_cast<const Element&>(node), styled->style, "after"))
             styled->children.push_back(std::move(after));
@@ -1257,7 +1306,12 @@ StyleResolver::Change compareStyles(const ComputedStyle& a, const ComputedStyle&
         if (!a.get(name))
             note(name);
     }
-    if (a.variables != b.variables && (!a.variables || !b.variables || *a.variables != *b.variables))
+    auto same = [](auto& self, const VariableScope* x, const VariableScope* y) -> bool {
+        if (x == y)
+            return true;
+        return x && y && x->own == y->own && self(self, x->parent.get(), y->parent.get());
+    };
+    if (!same(same, a.variables.get(), b.variables.get()))
         change = std::max(change, Change::Paint); // var() results are already in the properties
     return change;
 }
@@ -1317,7 +1371,11 @@ std::unique_ptr<StyledNode> StyleResolver::resolve(const dom::Document& document
 {
     m_generated.clear();
     const Element* root = document.documentElement();
-    return root ? build(*root, nullptr) : nullptr;
+    auto filter = std::make_unique<AncestorFilter>();
+    m_filter = filter.get();
+    auto styled = root ? build(*root, nullptr) : nullptr;
+    m_filter = nullptr;
+    return styled;
 }
 
 void dumpStyledTree(const StyledNode& node, std::ostream& out, const ComputedStyle* parent, int depth)

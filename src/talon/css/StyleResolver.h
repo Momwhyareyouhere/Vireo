@@ -5,6 +5,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <array>
+#include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -16,13 +18,29 @@ namespace talon::css {
 
 using PropertyMap = std::map<std::string, std::string, std::less<>>;
 
+// Custom properties (--name) defined on one element, on top of those it
+// inherits. Pages can define thousands on :root; copying them for every
+// element that adds one made styling slow, so scopes are layered instead.
+struct VariableScope {
+    PropertyMap own;
+    std::shared_ptr<const VariableScope> parent;
+
+    const std::string* find(std::string_view name) const
+    {
+        for (const VariableScope* scope = this; scope; scope = scope->parent.get()) {
+            if (auto it = scope->own.find(name); it != scope->own.end())
+                return &it->second;
+        }
+        return nullptr;
+    }
+};
+
 struct ComputedStyle {
     // Property name -> computed value. font-size is always resolved to px.
     PropertyMap properties;
 
-    // Custom properties (--name). Pages can define thousands of them on
-    // :root, so children share their parent's map instead of copying it.
-    std::shared_ptr<const PropertyMap> variables;
+    // Custom properties, shared with the parent unless this element adds some.
+    std::shared_ptr<const VariableScope> variables;
 
     const std::string* get(std::string_view name) const
     {
@@ -75,7 +93,30 @@ private:
         const Rule* rule;
         Origin origin;
         size_t order;
+        // Tags, ids and classes some ancestor must have (".nav a" needs an
+        // ancestor with class nav): checked against the ancestor filter.
+        std::array<uint32_t, 4> ancestorHashes {};
+        uint8_t ancestorHashCount = 0;
     };
+
+    // Which tags, ids and classes the ancestors of the element being styled
+    // have (a counting Bloom filter: "no" is certain, "yes" means maybe).
+    // Lets descendant selectors fail without walking up the tree.
+    class AncestorFilter {
+    public:
+        void add(uint32_t hash, int delta)
+        {
+            m_counts[hash & kMask] = static_cast<uint16_t>(m_counts[hash & kMask] + delta);
+            m_counts[(hash >> 12) & kMask] = static_cast<uint16_t>(m_counts[(hash >> 12) & kMask] + delta);
+        }
+        bool mayContain(uint32_t hash) const { return m_counts[hash & kMask] && m_counts[(hash >> 12) & kMask]; }
+        void element(const dom::Element& e, int delta);
+
+    private:
+        static constexpr uint32_t kMask = 4095;
+        std::array<uint16_t, 4096> m_counts {};
+    };
+    mutable AncestorFilter* m_filter = nullptr; // set while resolve() walks the tree
 
     std::unique_ptr<StyledNode> build(const dom::Node& node, const ComputedStyle* parent) const;
     std::unique_ptr<StyledNode> generate(const dom::Element& element, const ComputedStyle& elementStyle, std::string_view pseudo) const;
