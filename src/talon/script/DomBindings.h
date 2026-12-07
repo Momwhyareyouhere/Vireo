@@ -48,6 +48,10 @@ public:
     // Starts a request in the background; the page hands the result to
     // fetchDone() later.
     virtual void fetch(double id, const FetchRequest& request) = 0;
+    // localStorage for the page's origin, as JSON ({"key": "value", ...});
+    // empty when nothing is saved (or saving is off).
+    virtual std::string loadStorage() = 0;
+    virtual void saveStorage(const std::string& json) = 0;
 };
 
 class DomBindings {

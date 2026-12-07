@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <charconv>
 #include <atomic>
+#include <mutex>
+#include <sstream>
+#include <fstream>
 #include <cstdio>
 #include <cmath>
 #include <chrono>
@@ -1740,7 +1743,135 @@ std::optional<net::URL> Page::linkAt(float x, float y, float scrollY) const
 
 namespace {
 std::atomic<bool> g_scripting { true };
+std::mutex g_storageMutex;
+std::filesystem::path g_storageDirectory;
+
+// The file holding a site's localStorage: one per origin.
+std::filesystem::path storageFile(const net::URL& url)
+{
+    std::lock_guard lock(g_storageMutex);
+    if (g_storageDirectory.empty())
+        return {};
+    std::string name;
+    if (url.scheme() == "http" || url.scheme() == "https") {
+        name = url.scheme() + "_" + url.hostAndPort();
+        for (char& c : name) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
+                c = '_';
+        }
+    } else if (url.scheme() == "file") {
+        name = "file";
+    } else {
+        return {}; // data:, about: have no lasting storage
+    }
+    return g_storageDirectory / (name + ".json");
+}
 } // namespace
+
+namespace {
+// The specifiers a module imports statically: `import x from "a"`,
+// `import "a"`, `export * from "a"` (not import(), which may never run).
+// A rough scan: a false hit only downloads something unused.
+std::vector<std::string> staticImports(std::string_view source)
+{
+    std::vector<std::string> out;
+    auto identifier = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.'; };
+    for (std::string_view keyword : { std::string_view("from"), std::string_view("import") }) {
+        for (size_t at = source.find(keyword); at != std::string_view::npos && out.size() < 64; at = source.find(keyword, at + 1)) {
+            if (at > 0 && identifier(source[at - 1]))
+                continue;
+            size_t i = at + keyword.size();
+            while (i < source.size() && (source[i] == ' ' || source[i] == '\t' || source[i] == '\n' || source[i] == '\r'))
+                ++i;
+            if (i >= source.size() || (source[i] != '"' && source[i] != '\''))
+                continue;
+            size_t end = source.find(source[i], i + 1);
+            if (end == std::string_view::npos || end - i > 300)
+                continue;
+            std::string_view specifier = source.substr(i + 1, end - i - 1);
+            if (!specifier.empty() && specifier.find('\n') == std::string_view::npos)
+                out.emplace_back(specifier);
+        }
+    }
+    return out;
+}
+} // namespace
+
+// Module sources by URL, shared with the threads that download them.
+struct Page::ModuleCache {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::string> sources;
+    std::unordered_set<std::string> failed;
+    std::function<std::optional<std::string>(const std::string&, const std::string&)> resolve;
+    net::URL document;
+
+    std::optional<std::string> get(const std::string& url)
+    {
+        std::lock_guard lock(mutex);
+        auto it = sources.find(url);
+        return it == sources.end() ? std::nullopt : std::optional(it->second);
+    }
+    void put(const std::string& url, std::string source)
+    {
+        std::lock_guard lock(mutex);
+        sources[url] = std::move(source);
+    }
+    bool allowed(const net::URL& url) const { return url.scheme() != "file" || document.scheme() == "file"; }
+
+    // Downloads the modules the roots import, and theirs, in parallel a
+    // level at a time (roots already here are just scanned).
+    void prefetch(std::vector<std::string> roots, const net::LoadOptions& options)
+    {
+        std::unordered_set<std::string> seen;
+        std::vector<std::string> level = std::move(roots);
+        for (int depth = 0; depth < 20 && !level.empty() && seen.size() < 300; ++depth) {
+            std::vector<std::string> known, missing;
+            std::vector<net::URL> urls;
+            for (const auto& url : level) {
+                if (!seen.insert(url).second)
+                    continue;
+                std::lock_guard lock(mutex);
+                if (sources.contains(url)) {
+                    known.push_back(url);
+                } else if (!failed.contains(url)) {
+                    auto parsed = net::URL::parse(url);
+                    if (parsed && allowed(*parsed)) {
+                        missing.push_back(url);
+                        urls.push_back(*parsed);
+                    }
+                }
+            }
+            auto responses = net::loadAll(urls, options);
+            for (size_t k = 0; k < missing.size(); ++k) {
+                std::lock_guard lock(mutex);
+                if (responses[k] && responses[k]->status < 400) {
+                    sources[missing[k]] = std::move(responses[k]->body);
+                    known.push_back(missing[k]);
+                } else {
+                    failed.insert(missing[k]);
+                }
+            }
+            std::vector<std::string> next;
+            for (const auto& url : known) {
+                std::vector<std::string> specifiers;
+                {
+                    std::lock_guard lock(mutex);
+                    specifiers = staticImports(sources[url]);
+                }
+                for (const auto& specifier : specifiers)
+                    if (auto resolved = resolve(specifier, url); resolved && !seen.contains(*resolved))
+                        next.push_back(*resolved);
+            }
+            level = std::move(next);
+        }
+    }
+};
+
+void Page::setStorageDirectory(std::filesystem::path directory)
+{
+    std::lock_guard lock(g_storageMutex);
+    g_storageDirectory = std::move(directory);
+}
 
 void Page::setScriptingEnabled(bool enabled) { g_scripting = enabled; }
 bool Page::scriptingEnabled() { return g_scripting; }
@@ -1824,6 +1955,32 @@ public:
             m_page.m_cookieJar->store(m_page.m_response.url, cookie);
     }
     void fetch(double id, const script::FetchRequest& request) override { m_page.startFetch(id, request); }
+    std::string loadStorage() override
+    {
+        std::filesystem::path file = storageFile(m_page.m_response.url);
+        if (file.empty())
+            return {};
+        std::ifstream in(file, std::ios::binary);
+        std::stringstream text;
+        text << in.rdbuf();
+        return text.str();
+    }
+    void saveStorage(const std::string& json) override
+    {
+        std::filesystem::path file = storageFile(m_page.m_response.url);
+        if (file.empty() || json.size() > 5 * 1024 * 1024) // 5 MB a site, like other browsers
+            return;
+        std::error_code error;
+        std::filesystem::create_directories(file.parent_path(), error);
+        std::filesystem::path temp = file.string() + ".tmp";
+        {
+            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+            out << json;
+            if (!out)
+                return;
+        }
+        std::filesystem::rename(temp, file, error);
+    }
     void navigate(const net::URL& url, bool) override
     {
         net::Request request;
@@ -1851,13 +2008,21 @@ void Page::flushForScripts(bool needLayout)
 void Page::runScripts(bool fetch, const net::LoadOptions& options)
 {
     // Scripts we can run: classic JavaScript (not modules, not templates).
-    auto runnable = [](const dom::Element& e) {
+    auto scriptType = [](const dom::Element& e) {
         const std::string* type = e.getAttribute("type");
-        if (!type)
-            return true;
-        std::string t = *type;
+        std::string t = type ? *type : "";
         for (char& c : t)
             c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        return t;
+    };
+    auto isModule = [&](const dom::Element& e) { return scriptType(e) == "module"; };
+    // Classic scripts (unless marked nomodule: we run modules) and modules.
+    auto runnable = [&](const dom::Element& e) {
+        std::string t = scriptType(e);
+        if (t == "module")
+            return true;
+        if (e.hasAttribute("nomodule"))
+            return false;
         return t.empty() || t == "text/javascript" || t == "application/javascript" || t == "text/ecmascript" || t == "application/x-javascript";
     };
     auto collect = [&](std::vector<const dom::Element*>& out) {
@@ -1886,6 +2051,81 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
     m_scriptHost = std::make_unique<PageScriptHost>(*this);
     m_bindings = std::make_unique<script::DomBindings>(*m_engine, *m_document, *m_scriptHost);
 
+    // Modules: an import map (<script type="importmap">) names bare
+    // specifiers; everything else resolves like a URL.
+    std::vector<std::pair<std::string, std::string>> importMap;
+    {
+        auto findMap = [&](auto& self, const dom::Node& n) -> const dom::Element* {
+            for (const auto& c : n.children()) {
+                if (c->isElement() && static_cast<const dom::Element&>(*c).tagName() == "script" && scriptType(static_cast<const dom::Element&>(*c)) == "importmap")
+                    return static_cast<const dom::Element*>(c.get());
+                if (const dom::Element* found = self(self, *c))
+                    return found;
+            }
+            return nullptr;
+        };
+        if (const dom::Element* map = findMap(findMap, *m_document))
+            importMap = m_engine->jsonStrings(textContent(*map), "imports");
+    }
+    net::URL documentUrl = m_response.url;
+    m_engine->resolveModule = [importMap, documentUrl](const std::string& specifier, const std::string& base) -> std::optional<std::string> {
+        bool relative = specifier.starts_with("/") || specifier.starts_with("./") || specifier.starts_with("../");
+        if (!relative) {
+            // Exact entries, then the longest "prefix/" entry.
+            std::optional<std::pair<std::string, std::string>> best;
+            for (const auto& [from, to] : importMap) {
+                if (from == specifier)
+                    return net::URL::parse(to, &documentUrl) ? std::optional(net::URL::parse(to, &documentUrl)->serialize()) : std::nullopt;
+                if (from.ends_with('/') && specifier.starts_with(from) && (!best || from.size() > best->first.size()))
+                    best = std::pair { from, to };
+            }
+            if (best) {
+                auto url = net::URL::parse(best->second + specifier.substr(best->first.size()), &documentUrl);
+                return url ? std::optional(url->serialize()) : std::nullopt;
+            }
+            if (specifier.find(':') == std::string::npos)
+                return std::nullopt; // a bare name the page didn't map
+        }
+        auto baseUrl = net::URL::parse(base, &documentUrl);
+        auto url = net::URL::parse(specifier, baseUrl ? &*baseUrl : &documentUrl);
+        return url ? std::optional(url->serialize()) : std::nullopt;
+    };
+    auto modules = std::make_shared<ModuleCache>();
+    modules->resolve = m_engine->resolveModule;
+    modules->document = documentUrl;
+    net::LoadOptions moduleOptions = m_fetchOptions;
+    moduleOptions.timeout = std::chrono::milliseconds(10000);
+    // Usually already prefetched; otherwise downloaded right here.
+    m_engine->loadModule = [modules, moduleOptions](const std::string& url) -> std::optional<std::string> {
+        if (auto source = modules->get(url))
+            return source;
+        auto parsed = net::URL::parse(url);
+        if (!parsed || !modules->allowed(*parsed))
+            return std::nullopt;
+        auto response = net::load(*parsed, moduleOptions);
+        if (!response || response->status >= 400)
+            return std::nullopt;
+        modules->put(url, response->body);
+        return response->body;
+    };
+    // import(): download the module and what it imports in the background.
+    m_engine->startImport = [this, modules, moduleOptions](const std::string& url, double id) {
+        ++m_fetchRunning;
+        m_fetchThreads.emplace_back([this, modules, moduleOptions, url, id](std::stop_token stop) mutable {
+            moduleOptions.stop = stop;
+            modules->prefetch({ url }, moduleOptions);
+            std::function<void()> wake;
+            {
+                std::lock_guard lock(m_fetchMutex);
+                m_fetchResults.push_back({ id, {}, true });
+                wake = m_fetchWake;
+            }
+            --m_fetchRunning;
+            if (wake)
+                wake();
+        });
+    };
+
     // Run scripts in document order; scripts that scripts add run after.
     std::unordered_set<const dom::Element*> ran;
     constexpr size_t kMaxScripts = 200;
@@ -1909,7 +2149,14 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
             else
                 std::cerr << "[error] script " << urls[k].serialize() << ": " << (responses[k] ? responses[k]->reason : responses[k].error()) << "\n";
         }
-        for (size_t i = 0; i < scripts.size(); ++i) {
+        std::vector<size_t> order;
+        for (size_t i = 0; i < scripts.size(); ++i)
+            if (!isModule(*scripts[i]))
+                order.push_back(i);
+        for (size_t i = 0; i < scripts.size(); ++i)
+            if (isModule(*scripts[i]))
+                order.push_back(i);
+        for (size_t i : order) {
             if (options.stop.stop_requested() || ran.size() >= kMaxScripts)
                 break;
             const dom::Element* script = scripts[i];
@@ -1926,6 +2173,20 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
                 name = "inline script";
             }
             m_engine->beginTask();
+            if (isModule(*script)) {
+                // A module is named by its URL (inline ones by the page's,
+                // made unique) so its imports resolve against it.
+                static int inlineModules = 0;
+                auto url = net::URL::parse(name, &m_response.url);
+                std::string moduleName = script->getAttribute("src") && url ? url->serialize()
+                                                                            : m_response.url.serialize(false) + "#module-" + std::to_string(++inlineModules);
+                modules->put(moduleName, source);
+                modules->prefetch({ moduleName }, moduleOptions); // its imports, in parallel
+                auto result = m_engine->evaluateModule(source, moduleName);
+                if (!result)
+                    std::cerr << "[error] " << result.error() << "\n";
+                continue;
+            }
             auto result = m_engine->evaluate(source, name);
             if (!result)
                 std::cerr << "[error] " << result.error() << "\n";
@@ -2160,8 +2421,12 @@ int Page::deliverFetches()
     }
     if (results.empty() || !m_bindings)
         return 0;
-    for (const auto& r : results)
-        m_bindings->fetchDone(r.id, r.json);
+    for (const auto& r : results) {
+        if (r.import)
+            m_engine->finishImport(r.id);
+        else
+            m_bindings->fetchDone(r.id, r.json);
+    }
     // Join threads that are done.
     if (m_fetchRunning == 0)
         m_fetchThreads.clear();

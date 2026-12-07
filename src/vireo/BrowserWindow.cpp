@@ -541,6 +541,9 @@ public:
         m_textCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
         m_fonts = talon::layout::createSystemFontProvider();
         talon::Page::setScriptingEnabled(m_config.javascript);
+        // localStorage lasts between runs like cookies do (and not when they're off).
+        bool keepStorage = m_config.cookies && (!std::getenv("VIREO_SNAPSHOT") || std::getenv("VIREO_SNAPSHOT_LIBRARY"));
+        talon::Page::setStorageDirectory(keepStorage ? cookiesPath().parent_path() / "storage" : std::filesystem::path {});
         m_loadEvent = SDL_RegisterEvents(1);
         m_fetchEvent = SDL_RegisterEvents(1);
         if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))

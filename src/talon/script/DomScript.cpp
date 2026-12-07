@@ -600,7 +600,12 @@ class HTMLElement extends Element {
   get open() { return this.hasAttribute('open'); }
   set open(v) { this.toggleAttribute('open', !!v); }
   show() { this.open = true; } showModal() { this.open = true; } close() { this.open = false; }
-  get content() { return this.localName === 'template' ? lazy(this, 'content', () => { const f = document.createDocumentFragment(); f.append(...this.childNodes); return f; }) : undefined; }
+  // <template>: its contents as a fragment; <meta>: the content attribute.
+  get content() {
+    if (this.localName !== 'template') return N.getAttr(this[H], 'content') || '';
+    return lazy(this, 'content', () => { const f = document.createDocumentFragment(); f.append(...this.childNodes); return f; });
+  }
+  set content(v) { N.setAttr(this[H], 'content', String(v)); }
 }
 defineHandlers(HTMLElement.prototype);
 // Reflected attributes.
@@ -608,7 +613,7 @@ for (const [prop, attr] of [['title', 'title'], ['lang', 'lang'], ['dir', 'dir']
   ['alt', 'alt'], ['placeholder', 'placeholder'], ['htmlFor', 'for'], ['accessKey', 'accesskey'], ['autocomplete', 'autocomplete'],
   ['download', 'download'], ['media', 'media'], ['charset', 'charset'], ['crossOrigin', 'crossorigin'], ['integrity', 'integrity'],
   ['referrerPolicy', 'referrerpolicy'], ['srcset', 'srcset'], ['sizes', 'sizes'], ['loading', 'loading'], ['decoding', 'decoding'],
-  ['enctype', 'enctype'], ['method', 'method'], ['content', 'content'], ['httpEquiv', 'http-equiv'], ['role', 'role'], ['pattern', 'pattern'],
+  ['enctype', 'enctype'], ['method', 'method'], ['httpEquiv', 'http-equiv'], ['role', 'role'], ['pattern', 'pattern'],
   ['min', 'min'], ['max', 'max'], ['step', 'step'], ['accept', 'accept'], ['wrap', 'wrap'], ['label', 'label'], ['width', 'width'], ['height', 'height'],
   ['colSpan', 'colspan'], ['rowSpan', 'rowspan'], ['inputMode', 'inputmode'], ['enterKeyHint', 'enterkeyhint'], ['nonce', 'nonce'], ['as', 'as']])
   Object.defineProperty(HTMLElement.prototype, prop, {
@@ -917,15 +922,43 @@ g.reportError = report;
 
 // --- storage ---
 class Storage {
-  constructor() { hidden(this, '_items', new Map()); }
+  constructor(persistent) {
+    hidden(this, '_items', new Map());
+    hidden(this, '_persistent', !!persistent);
+    hidden(this, '_saving', false);
+    if (persistent) {
+      // Saved by an earlier visit to this site.
+      try {
+        const saved = N.page('storage');
+        if (saved) for (const [k, v] of Object.entries(JSON.parse(saved))) this._items.set(k, String(v));
+      } catch (e) {}
+    }
+  }
+  _changed() {
+    if (!this._persistent || this._saving) return;
+    this._saving = true;
+    // One write for a burst of changes.
+    queueMicrotask(() => {
+      this._saving = false;
+      N.page('saveStorage', JSON.stringify(Object.fromEntries(this._items)));
+    });
+  }
   get length() { return this._items.size; }
   key(i) { return [...this._items.keys()][i] ?? null; }
   getItem(k) { k = String(k); return this._items.has(k) ? this._items.get(k) : null; }
-  setItem(k, v) { this._items.set(String(k), String(v)); }
-  removeItem(k) { this._items.delete(String(k)); }
-  clear() { this._items.clear(); }
+  setItem(k, v) {
+    k = String(k);
+    v = String(v);
+    let size = k.length + v.length;
+    for (const [key, value] of this._items) if (key !== k) size += key.length + value.length;
+    if (size > 5 * 1024 * 1024) throw new DOMException("Setting the value of '" + k + "' exceeded the quota.", 'QuotaExceededError');
+    this._items.set(k, v);
+    this._changed();
+  }
+  removeItem(k) { if (this._items.delete(String(k))) this._changed(); }
+  clear() { if (this._items.size) { this._items.clear(); this._changed(); } }
 }
-const storage = () => new Proxy(new Storage(), {
+const storage = persistent => new Proxy(new Storage(persistent), {
   get(t, k) { if (typeof k === 'symbol' || k in t) { const v = t[k]; return typeof v === 'function' ? v.bind(t) : v; } return t.getItem(k) ?? undefined; },
   set(t, k, v) { t.setItem(k, v); return true; },
   deleteProperty(t, k) { t.removeItem(k); return true; },
@@ -933,8 +966,8 @@ const storage = () => new Proxy(new Storage(), {
   getOwnPropertyDescriptor(t, k) { return t._items.has(k) ? { value: t._items.get(k), enumerable: true, configurable: true, writable: true } : undefined; },
 });
 g.Storage = Storage;
-g.localStorage = storage();
-g.sessionStorage = storage();
+g.localStorage = storage(true);   // kept between runs (per site)
+g.sessionStorage = storage(false); // only while the page is open
 
 // --- performance, crypto ---
 const start = N.page('now');
@@ -1036,7 +1069,35 @@ g.TextDecoder = class TextDecoder {
     try { return decodeURIComponent(escape(s)); } catch (e) { return s; }
   }
 };
-g.customElements = { define() {}, get() { return undefined; }, whenDefined() { return Promise.resolve(); }, upgrade() {} };
+// Custom elements are registered (so code waiting on whenDefined() waits
+// for real) but not upgraded: pages show their server-rendered markup.
+g.CustomElementRegistry = class CustomElementRegistry {
+  constructor() { hidden(this, '_defined', new Map()); hidden(this, '_waiting', new Map()); }
+  define(name, constructor) {
+    name = String(name);
+    if (!/^[a-z][a-z0-9._\u00b7-]*-[a-z0-9._\u00b7-]*$/.test(name)) throw new DOMException("'" + name + "' is not a valid custom element name", 'SyntaxError');
+    if (this._defined.has(name)) throw new DOMException("'" + name + "' has already been defined", 'NotSupportedError');
+    if (typeof constructor !== 'function') throw new TypeError('The constructor must be a function');
+    this._defined.set(name, constructor);
+    const waiting = this._waiting.get(name);
+    if (waiting) { this._waiting.delete(name); waiting.resolve(constructor); }
+  }
+  get(name) { return this._defined.get(String(name)); }
+  getName(constructor) { for (const [n, c] of this._defined) if (c === constructor) return n; return null; }
+  whenDefined(name) {
+    name = String(name);
+    if (this._defined.has(name)) return Promise.resolve(this._defined.get(name));
+    let waiting = this._waiting.get(name);
+    if (!waiting) {
+      let resolve;
+      const promise = new Promise(r => resolve = r);
+      this._waiting.set(name, waiting = { promise, resolve });
+    }
+    return waiting.promise;
+  }
+  upgrade() {}
+};
+g.customElements = new g.CustomElementRegistry();
 // --- fetch, XMLHttpRequest ---
 class Headers {
   constructor(init) {

@@ -3,6 +3,10 @@
 #include <chrono>
 #include <expected>
 #include <functional>
+#include <map>
+#include <optional>
+#include <utility>
+#include <vector>
 #include <string>
 #include <string_view>
 
@@ -24,6 +28,23 @@ public:
     // returns its message and where it happened.
     std::expected<std::string, std::string> evaluate(std::string_view source, const std::string& name = "script", bool quoteStrings = false);
 
+    // Runs a module script (type="module"): its imports are resolved with
+    // resolveModule and loaded with loadModule. `name` is its URL.
+    std::expected<void, std::string> evaluateModule(std::string_view source, const std::string& name);
+    // "./a.js" imported by base -> the module's URL (nullopt: can't).
+    std::function<std::optional<std::string>(const std::string& specifier, const std::string& base)> resolveModule;
+    // A module's source, fetched by URL (nullopt: failed). Time spent here
+    // doesn't count against the script time limit.
+    std::function<std::optional<std::string>(const std::string& url)> loadModule;
+    // import(): download `url` (and what it imports) in the background,
+    // then call finishImport(id). Without this, import() loads right away.
+    std::function<void(const std::string& url, double id)> startImport;
+    void finishImport(double id);
+
+    // The string properties of a JSON object's member (`key`), e.g. an
+    // import map's "imports".
+    std::vector<std::pair<std::string, std::string>> jsonStrings(const std::string& json, const char* key);
+
     // Runs promise jobs until none are left (after every script and task).
     void runJobs();
 
@@ -43,12 +64,24 @@ public:
 
     // The text of the pending exception (and clears it).
     std::string takeException();
+    // An error value as text ("TypeError: x (file:3:5)").
+    std::string describe(void* value);
 
 private:
     JSRuntime* m_runtime;
     JSContext* m_context;
     std::chrono::steady_clock::time_point m_deadline {};
+    struct PendingImport {
+        void* token; // a heap JSValue
+        std::string base, specifier;
+    };
+    std::map<double, PendingImport> m_imports;
+    double m_nextImport = 0;
     friend int interruptHandler(JSContext*, void*);
+
+public: // for the module callbacks in Engine.cpp
+    double queueImport(void* token, std::string base, std::string specifier);
+    void excludeTime(std::chrono::steady_clock::duration spent);
 };
 
 } // namespace talon::script

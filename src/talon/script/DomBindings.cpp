@@ -607,6 +607,12 @@ NATIVE(nPage)
         return JS_NewFloat64(ctx, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count());
     if (what == "document")
         return handleValue(ctx, &bindings(ctx).document());
+    if (what == "storage")
+        return make(ctx, host.loadStorage());
+    if (what == "saveStorage") {
+        host.saveStorage(str(ctx, arg(argc, argv, 1)));
+        return JS_UNDEFINED;
+    }
     return JS_UNDEFINED;
 }
 

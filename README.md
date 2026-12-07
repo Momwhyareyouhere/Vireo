@@ -173,7 +173,7 @@ bottom and on `about:downloads`.
     filter and layered CSS variables (GitHub styling 551 -> 125 ms), styled trees
     3.4x smaller (shared inherited properties), lighter font caches
 
-19. **JavaScript** (in progress) run by QuickJS-ng (modern JavaScript, small and
+19. **JavaScript** ✅ run by QuickJS-ng (modern JavaScript, small and
     fast to build); Vireo's DOM on top: inline and external scripts in order,
     document/elements/text (querying, traversal, changes, innerHTML, attributes,
     classList, dataset, style, form values, layout answers), events (listeners,
@@ -182,8 +182,12 @@ bottom and on `about:downloads`.
     at up to 30 fps; background tabs once a second), location/navigation, storage,
     URL, matchMedia, observers, fetch and XMLHttpRequest (background threads; same-
     origin rules and CORS with preflights, cookies only where allowed; requests made
-    while loading get 3 seconds before the first render). About 2 MB more memory per
-    page. Still to do: module scripts, keeping localStorage between runs
+    while loading get 3 seconds before the first render), module scripts (import
+    maps, import.meta, top-level await; each module's imports download in parallel,
+    import() in the background; nomodule scripts are skipped), custom element
+    registry (no upgrades: server-rendered markup stays). localStorage is kept per
+    site in ~/.local/share/vireo/storage/ (5 MB a site; not kept when cookies are
+    off). About 2 MB more memory per page
 
 ### Next, in order
 

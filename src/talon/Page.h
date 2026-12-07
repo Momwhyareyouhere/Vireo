@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <expected>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -185,6 +186,9 @@ public:
     // --- Scripts ------------------------------------------------------------
     // JavaScript runs in pages unless turned off (for every page from then on).
     static void setScriptingEnabled(bool enabled);
+    // Where localStorage is kept between runs (one file per site); empty
+    // keeps it in memory only.
+    static void setStorageDirectory(std::filesystem::path directory);
     static bool scriptingEnabled();
     // Runs JavaScript in the page (for tests and tools): the result as
     // console.log shows it, strings quoted.
@@ -274,8 +278,10 @@ private:
     struct FetchResult {
         double id;
         std::string json;
+        bool import = false; // an import() whose modules are now downloaded
     };
     void startFetch(double id, const script::FetchRequest& request);
+    struct ModuleCache;
     net::LoadOptions m_fetchOptions;
     mutable std::mutex m_fetchMutex;
     std::vector<FetchResult> m_fetchResults;

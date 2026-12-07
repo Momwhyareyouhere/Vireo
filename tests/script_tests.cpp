@@ -2,6 +2,7 @@
 // after scripts change them.
 #include "Test.h"
 
+#include <filesystem>
 #include <thread>
 
 #include <netinet/in.h>
@@ -113,6 +114,12 @@ public:
                 if (path == "/data.json") {
                     out = "{\"items\":[\"a\",\"b\"]}";
                     extra = "Content-Type: application/json\r\n";
+                } else if (path == "/lib.js") {
+                    out = "export const answer = 42; export default function greet(n) { return 'hi ' + n }";
+                    extra = "Content-Type: text/javascript\r\n";
+                } else if (path == "/nested/a.js") {
+                    out = "import { answer } from '../lib.js'; export const doubled = answer * 2;";
+                    extra = "Content-Type: text/javascript\r\n";
                 } else if (path == "/open") {
                     out = "open data";
                     extra = "Access-Control-Allow-Origin: *\r\n";
@@ -352,6 +359,91 @@ int main()
         expectEqual("fetch after loading", eval(*fp, "results.later"), "2");
         expectEqual("Headers", eval(*fp, "const h = new Headers({ 'Content-Type': 'a' }); h.append('x', '1'); h.append('X', '2'); [h.get('content-type'), h.get('x')]"), "[ 'a', '1, 2' ]");
         expectEqual("FormData", eval(*fp, "const fd = new FormData(); fd.append('a', 1); fd.append('a', 2); fd.getAll('a')"), "[ '1', '2' ]");
+    }
+
+    // --- Module scripts ---
+    {
+        FetchServer server;
+        std::string base = "http://127.0.0.1:" + std::to_string(server.port);
+        std::string errors;
+        auto mp = pageAt(base + "/page.html",
+            "<script type=importmap>{\"imports\": {\"lib\": \"/lib.js\", \"pkg/\": \"/nested/\"}}</script>"
+            "<script type=module>"
+            "import greet, { answer } from 'lib';"
+            "import { doubled } from './nested/a.js';"
+            "import { doubled as again } from 'pkg/a.js';"
+            "window.mod = [greet('x'), answer, doubled, again, import.meta.url.includes('#module')];"
+            "const dynamic = await import('/lib.js');"
+            "window.tla = dynamic.answer;"
+            "window.order.push('module')"
+            "</script>"
+            "<script>window.order = ['classic']</script>"
+            "<script nomodule>window.legacy = true</script>"
+            "<script type=module src=/nested/a.js></script>"
+            "<script type=module>import nope from 'not-mapped'; window.bad = true</script>"
+            "<script type=module>window.afterBad = true</script>");
+        expectEqual("imports: default, named, relative, mapped", eval(*mp, "mod"), "[ 'hi x', 42, 84, 84, true ]");
+        expectEqual("top-level await and dynamic import", eval(*mp, "tla"), "42");
+        expectEqual("modules run after classic scripts", eval(*mp, "order"), "[ 'classic', 'module' ]");
+        expectEqual("nomodule scripts are skipped", eval(*mp, "typeof legacy"), "'undefined'");
+        expectEqual("an unresolvable import fails only its module", eval(*mp, "[typeof bad, afterBad]"), "[ 'undefined', true ]");
+        expectEqual("modules are strict and scoped", eval(*mp, "typeof greet"), "'undefined'");
+
+        // import() after loading downloads in the background.
+        eval(*mp, "window.late = null; import('/nested/a.js').then(m => late = m.doubled)");
+        for (int i = 0; i < 400 && mp->fetchesPending(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            mp->deliverFetches();
+        }
+        mp->deliverFetches();
+        expectEqual("import() after loading", eval(*mp, "late"), "84");
+        eval(*mp, "window.missing = null; import('not-mapped-either').catch(e => missing = e.name)");
+        for (int i = 0; i < 400 && mp->fetchesPending(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            mp->deliverFetches();
+        }
+        mp->deliverFetches();
+        expectEqual("a failed import() rejects", eval(*mp, "missing"), "'TypeError'");
+        // A page closed with an import still downloading doesn't hang or leak.
+        eval(*mp, "import('/nested/a.js?again')");
+    }
+
+    // --- Custom elements are registered ---
+    {
+        auto cp = pageFrom("<x-card>hello</x-card><script>"
+            "var log = [];"
+            "customElements.whenDefined('x-card').then(c => log.push('defined ' + (c === XCard)));"
+            "class XCard extends HTMLElement {}"
+            "Promise.resolve().then(() => { log.push('before'); customElements.define('x-card', XCard) });"
+            "</script>");
+        expectEqual("whenDefined waits for define", eval(*cp, "log"), "[ 'before', 'defined true' ]");
+        expectEqual("get and getName", eval(*cp, "[customElements.get('x-card') === XCard, customElements.getName(XCard), customElements.get('y-card')]"), "[ true, 'x-card', undefined ]");
+        expectEqual("bad names", eval(*cp, "try { customElements.define('nodash', class extends HTMLElement {}) } catch (e) { e.name }"), "'SyntaxError'");
+        expectEqual("server markup stays", eval(*cp, "document.querySelector('x-card').textContent"), "'hello'");
+    }
+
+    // --- localStorage lasts between page loads ---
+    {
+        std::filesystem::path dir = std::filesystem::temp_directory_path() / ("vireo-storage-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        Page::setStorageDirectory(dir);
+        auto first = pageFrom("<script>localStorage.setItem('theme', 'dark'); localStorage.count = '3'; sessionStorage.setItem('tab', 'x')</script>");
+        auto second = pageFrom("<p>again</p>");
+        expectEqual("localStorage is still there", eval(*second, "[localStorage.getItem('theme'), localStorage.count, localStorage.length]"), "[ 'dark', '3', 2 ]");
+        expectEqual("sessionStorage isn't", eval(*second, "sessionStorage.getItem('tab')"), "null");
+        net::Response other;
+        other.url = *net::URL::parse("https://other.example/");
+        other.status = 200;
+        other.headers.add("Content-Type", "text/html");
+        other.body = "<p>other site</p>";
+        auto otherSite = Page::fromResponse(std::move(other), fonts, { 800, 600 }, Page::Subresources::None);
+        expectEqual("other sites don't see it", eval(*otherSite, "localStorage.length"), "0");
+        eval(*second, "localStorage.removeItem('theme')");
+        auto third = pageFrom("<p>third</p>");
+        expectEqual("removals are saved", eval(*third, "[localStorage.getItem('theme'), localStorage.length]"), "[ null, 1 ]");
+        expectEqual("quota", eval(*third, "try { localStorage.setItem('big', 'x'.repeat(6 * 1024 * 1024)) } catch (e) { e.name }"), "'QuotaExceededError'");
+        Page::setStorageDirectory({});
+        std::filesystem::remove_all(dir);
     }
 
     // --- Errors don't stop the page ---
