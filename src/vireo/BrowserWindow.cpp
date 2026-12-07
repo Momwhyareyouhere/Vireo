@@ -540,6 +540,7 @@ public:
         m_handCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
         m_textCursor = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT);
         m_fonts = talon::layout::createSystemFontProvider();
+        talon::Page::setScriptingEnabled(m_config.javascript);
         m_loadEvent = SDL_RegisterEvents(1);
         if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))
             m_cookies.deserialize(readFile(cookiesPath()));
@@ -613,14 +614,19 @@ public:
             // times a second to animate the loading bar (tabs and toolbar only).
             SDL_Event event;
             bool anyLoading = std::any_of(m_tabs.begin(), m_tabs.end(), [](const auto& t) { return t->loading(); });
-            bool got = anyLoading ? SDL_WaitEventTimeout(&event, 50) : SDL_WaitEvent(&event);
-            if (!got && !anyLoading)
+            std::optional<double> wait = timerWait();
+            if (anyLoading || std::getenv("VIREO_SNAPSHOT")) // snapshots poll until they're ready
+                wait = wait ? std::min(*wait, 50.0) : 50.0;
+            bool got = wait ? SDL_WaitEventTimeout(&event, static_cast<Sint32>(std::ceil(*wait))) : SDL_WaitEvent(&event);
+            if (!got && !wait)
                 break;
             if (got) {
                 do {
                     running = handle(event) && running;
                 } while (running && SDL_PollEvent(&event));
             }
+            if (running)
+                runPageTimers();
             if (running && m_dirty)
                 render();
             else if (running && anyLoading)
@@ -1186,6 +1192,10 @@ private:
         t.page = std::move(page);
         t.pageFonts = std::move(fonts);
         fit(t);
+        if (auto navigation = t.page->takeNavigation()) { // a JavaScript redirect while loading
+            load(t, *navigation, historyTarget);
+            return;
+        }
         if (historyTarget < 0 && m_config.history && t.page->url().scheme() != "about") {
             Visit visit { static_cast<int64_t>(std::time(nullptr)), t.page->url().serialize(), t.page->title() };
             if (m_keepLibrary)
@@ -1293,6 +1303,8 @@ private:
             t.scrollY = clamped;
             m_dirty = true;
         }
+        if (t.page)
+            t.page->setScrollPosition(t.scrollY / t.zoom); // window.scrollY, in CSS px
     }
 
     void scrollBy(float dy) { scrollTo(tab().scrollY + dy); }
@@ -1347,7 +1359,65 @@ private:
             openSelect(*result.select);
             break;
         }
+        afterPageScripts(t);
         m_dirty = true;
+    }
+
+    // After scripts ran (an event, a timer, loading): redraw if they changed
+    // the page, and do what they asked (navigate, scroll).
+    void afterPageScripts(Tab& t)
+    {
+        if (!t.page)
+            return;
+        bool active = !m_tabs.empty() && &t == &tab();
+        if (t.page->afterScripts() && active) {
+            m_findDirty = true;
+            scrollTo(t.scrollY); // the page may have changed height
+            updateTitle();
+            m_dirty = true;
+        }
+        if (auto y = t.page->takeScrollRequest(); y && active)
+            scrollTo(*y * t.zoom);
+        if (auto navigation = t.page->takeNavigation())
+            load(t, *navigation, -1);
+    }
+
+    // Runs page timers: the active tab's when they're due, background tabs'
+    // at most once a second (they can't be seen, so they get little CPU).
+    void runPageTimers()
+    {
+        auto now = std::chrono::steady_clock::now();
+        bool background = now - m_lastBackgroundTimers >= std::chrono::seconds(1);
+        if (background)
+            m_lastBackgroundTimers = now;
+        for (size_t i = 0; i < m_tabs.size(); ++i) {
+            Tab& t = *m_tabs[i];
+            if (!t.page || t.loading())
+                continue;
+            bool active = i == m_active;
+            if (!active && !background)
+                continue;
+            auto next = t.page->nextTimer();
+            if (next && *next <= 1 && t.page->runTimers() > 0)
+                afterPageScripts(t);
+        }
+    }
+
+    // How long the event loop may sleep before a timer needs running (ms).
+    std::optional<double> timerWait()
+    {
+        std::optional<double> wait;
+        for (size_t i = 0; i < m_tabs.size(); ++i) {
+            Tab& t = *m_tabs[i];
+            if (!t.page || t.loading())
+                continue;
+            auto next = t.page->nextTimer();
+            if (!next)
+                continue;
+            double ms = i == m_active ? std::max(*next, 4.0) : 1000.0;
+            wait = wait ? std::min(*wait, ms) : ms;
+        }
+        return wait;
     }
 
     void revealFocusedControl()
@@ -1925,6 +1995,14 @@ private:
 
         if (t.page && y >= pageTop()) {
             auto result = t.page->click(x, y - pageTop() + t.scrollY, t.scrollY);
+            if (result.prevented) { // a script handled the click
+                afterPageScripts(t);
+                m_dirty = true;
+                return true;
+            }
+            afterPageScripts(t); // click listeners may have changed the page
+            if (!t.page || t.loading())
+                return true;
             if (result.effect != talon::Page::FormEffect::None) {
                 applyInteraction(result);
                 return true;
@@ -2291,6 +2369,14 @@ private:
             return false;
         if (std::any_of(m_tabs.begin(), m_tabs.end(), [](const auto& t) { return t->loading() || !t->page; }))
             return false;
+        // VIREO_SNAPSHOT_WAIT=ms: let timers run for a while first.
+        if (const char* wait = std::getenv("VIREO_SNAPSHOT_WAIT")) {
+            auto now = std::chrono::steady_clock::now();
+            if (m_snapshotReadySince == std::chrono::steady_clock::time_point {})
+                m_snapshotReadySince = now;
+            if (now - m_snapshotReadySince < std::chrono::milliseconds(std::atoi(wait)))
+                return false;
+        }
         if (const char* text = std::getenv("VIREO_SNAPSHOT_TYPE"); text && !m_snapshotTypeDone && tab().page) {
             m_snapshotTypeDone = true;
             while (tab().page->focusNextControl(true) && !tab().page->focusedControlTakesText()) {
@@ -2389,10 +2475,12 @@ private:
     Rect m_starButton;
     static constexpr float kSuggestionHeight = 40;
     bool m_selecting = false; // dragging out a text selection
+    std::chrono::steady_clock::time_point m_lastBackgroundTimers {};
     talon::Page::TextPosition m_selectionAnchor;
     int m_matchIndex = -1;
     bool m_snapshotFindDone = false;
     bool m_snapshotDragDone = false;
+    std::chrono::steady_clock::time_point m_snapshotReadySince {};
     bool m_snapshotZoomDone = false;
     bool m_snapshotAddressDone = false;
     bool m_snapshotTypeDone = false;

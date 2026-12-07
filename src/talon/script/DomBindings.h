@@ -1,17 +1,19 @@
 #pragma once
 
-#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "talon/css/StyleResolver.h"
 #include "talon/dom/Node.h"
-#include "talon/js/Realm.h"
 #include "talon/layout/Layout.h"
 #include "talon/net/URL.h"
+#include "talon/script/Engine.h"
 
-// The DOM as JavaScript sees it: document, elements, window.
+// The DOM as page scripts see it. Native operations work on node handles;
+// the DOM classes themselves (Node, Element, document, window, events,
+// timers) are JavaScript, in DomScript.cpp.
 namespace talon::script {
 
 // What the bindings need from the page around them.
@@ -38,48 +40,34 @@ public:
 
 class DomBindings {
 public:
-    DomBindings(js::Realm& realm, dom::Document& document, ScriptHost& host);
-    ~DomBindings();
-    DomBindings(const DomBindings&) = delete;
-    DomBindings& operator=(const DomBindings&) = delete;
+    DomBindings(Engine& engine, dom::Document& document, ScriptHost& host);
 
-    // The (one) wrapper of a node; null for nullptr.
-    js::Value wrap(dom::Node* node);
-    dom::Node* unwrap(const js::Value& v) const;
-    dom::Element* unwrapElement(const js::Value& v) const;
+    // Fires an event at a node (it bubbles). False if a listener called
+    // preventDefault().
+    bool dispatch(const dom::Node* target, const std::string& type, bool bubbles = true);
+    void setReadyState(const std::string& state);
+    // Runs the timers that are due; how many ran.
+    int runTimers();
+    // Milliseconds until the next timer is due, if any.
+    std::optional<double> nextTimer();
 
-    // A wrapper was collected: forget it (its node may get a new one).
-    void forget(dom::Node* node);
+    // Handles for nodes (what the JavaScript side holds).
+    double handle(const dom::Node* node);
+    dom::Node* node(double handle) const;
 
-    js::Realm& realm() { return m_realm; }
+    Engine& engine() { return m_engine; }
     dom::Document& document() { return m_document; }
     ScriptHost& host() { return m_host; }
     void changed() { ++m_document.version; }
 
-    // Property access on wrappers (see NodeWrapper).
-    bool get(dom::Node* node, const std::string& key, js::Value& out);
-    bool set(dom::Node* node, const std::string& key, const js::Value& value);
-
-    // DOM operations shared by several methods.
-    void insert(dom::Node* parent, dom::Node* child, dom::Node* before);
-    void remove(dom::Node* node);
-    std::string serialize(const dom::Node& node, bool includeSelf) const;
-    void setInnerHtml(dom::Element* element, const std::string& html);
-    std::vector<dom::Element*> querySelectorAll(dom::Node* root, const std::string& selectors, bool firstOnly);
-
-    js::Object* nodePrototype = nullptr;
-    js::Object* elementPrototype = nullptr;
-    js::Object* documentPrototype = nullptr;
-    js::Object* textPrototype = nullptr;
-
 private:
-    void install();
-    void installWindow();
+    double callHook(const char* name, const std::string& argument = {}, double number = 0);
 
-    js::Realm& m_realm;
+    Engine& m_engine;
     dom::Document& m_document;
     ScriptHost& m_host;
-    std::unordered_map<dom::Node*, js::Object*> m_wrappers;
+    std::vector<dom::Node*> m_nodes { nullptr }; // handle -> node (0 is null)
+    std::unordered_map<const dom::Node*, double> m_handles;
 };
 
 } // namespace talon::script

@@ -2,9 +2,9 @@
 // after scripts change them.
 #include "Test.h"
 
+#include <thread>
+
 #include "talon/Page.h"
-#include "talon/js/Builtins.h"
-#include "talon/js/Realm.h"
 
 using namespace talon;
 using test::expect;
@@ -41,15 +41,11 @@ std::unique_ptr<Page> pageFrom(const std::string& html)
     return Page::fromResponse(std::move(response), fonts, { 800, 600 }, Page::Subresources::None);
 }
 
-// Evaluates an expression in a page's realm, rendered like console.log.
+// Evaluates an expression in a page, rendered like console.log.
 std::string eval(Page& page, const std::string& source)
 {
-    if (!page.realm())
-        return "NO REALM";
-    auto result = page.realm()->evaluate(source, "test");
-    if (!result)
-        return "ERROR " + result.error();
-    return js::builtins::inspect(*page.realm(), *result, 1);
+    auto result = page.evaluateScript(source);
+    return result ? *result : "ERROR " + result.error();
 }
 
 std::string bodyText(Page& page) { return eval(page, "document.body.textContent"); }
@@ -174,6 +170,40 @@ int main()
     auto scroll = p.takeScrollRequest();
     expect("scrollTo asks the window", scroll && *scroll == 120);
 
+    // --- Events and timers ---
+    {
+        auto ev = pageFrom("<form id=f action='/go'><input id=i name=q></form><button id=b>x</button><p id=log></p><script>"
+                           "var fired = 0, loaded = [];"
+                           "document.getElementById('b').addEventListener('click', e => { e.target.textContent = 'clicked'; e.preventDefault() });"
+                           "document.body.addEventListener('click', e => { document.getElementById('log').textContent = 'bubbled from ' + e.target.id });"
+                           "document.getElementById('f').addEventListener('submit', e => e.preventDefault());"
+                           "document.getElementById('i').oninput = () => fired += 100;"
+                           "setTimeout(() => fired++, 0); setTimeout(() => fired += 10, 50); var tick = setInterval(() => { if (++fired > 1000) clearInterval(tick) }, 3600000);"
+                           "addEventListener('DOMContentLoaded', () => loaded.push('dom')); window.onload = () => loaded.push('load');"
+                           "</script>");
+        expectEqual("DOMContentLoaded and load", eval(*ev, "loaded"), "[ 'dom', 'load' ]");
+        expectEqual("zero-delay timers run during load", eval(*ev, "fired"), "1");
+        const dom::Element* button = ev->elementById("b");
+        expect("a listener can prevent the default", button && !ev->dispatchEvent(button, "click"));
+        expectEqual("the listener ran", eval(*ev, "document.getElementById('b').textContent"), "'clicked'");
+        expectEqual("events bubble", eval(*ev, "document.getElementById('log').textContent"), "'bubbled from b'");
+        expect("timers are pending", ev->nextTimer().has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        ev->runTimers();
+        expectEqual("later timers run when due", eval(*ev, "fired"), "11");
+        expect("the interval keeps a timer pending", ev->nextTimer() && *ev->nextTimer() > 1000);
+        eval(*ev, "clearInterval(tick)");
+        expect("cleared timers are gone", !ev->nextTimer());
+        ev->click(1, 1, 0); // focus nothing in particular
+        expectEqual("dispatchEvent from scripts", eval(*ev, "let n = 0; const t = new EventTarget(); t.addEventListener('ping', e => n += e.detail); t.dispatchEvent(new CustomEvent('ping', { detail: 5 })); n"), "5");
+        expectEqual("once listeners", eval(*ev, "let c = 0; document.body.addEventListener('x', () => c++, { once: true }); document.body.dispatchEvent(new Event('x')); document.body.dispatchEvent(new Event('x')); c"), "1");
+    }
+    {
+        auto nav = pageFrom("<p>redirecting</p><script>location.href = '/elsewhere'</script>");
+        auto target = nav->takeNavigation();
+        expect("JavaScript redirects are requested", target && target->url.serialize() == "https://test.example/elsewhere");
+    }
+
     // --- Errors don't stop the page ---
     {
         auto ep = pageFrom("<p id=x>before</p><script>undefinedFunction()</script><script>document.getElementById('x').textContent = 'after'</script>");
@@ -190,7 +220,7 @@ int main()
     {
         Page::setScriptingEnabled(false);
         auto off = pageFrom("<p id=x>static</p><script>document.getElementById('x').textContent = 'js'</script>");
-        expect("scripting can be turned off", !off->realm());
+        expect("scripting can be turned off", !off->hasScripting());
         Page::setScriptingEnabled(true);
     }
 

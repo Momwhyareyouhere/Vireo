@@ -25,8 +25,8 @@ tests/         engine tests and sample pages
 ## Build
 
 Needs a C++23 compiler, CMake, OpenSSL, zlib, FreeType, fontconfig, HarfBuzz, SDL3, libpng,
-libjpeg-turbo, giflib and libwebp
-(`pacman -S cmake openssl zlib freetype2 fontconfig harfbuzz sdl3 libpng libjpeg-turbo giflib libwebp`).
+libjpeg-turbo, giflib, libwebp and QuickJS-ng
+(`pacman -S cmake openssl zlib freetype2 fontconfig harfbuzz sdl3 libpng libjpeg-turbo giflib libwebp quickjs-ng`).
 
 ```sh
 cmake -B build -G Ninja
@@ -38,6 +38,8 @@ cmake --build build
 ./build/vireo --dom example.com                 # print the DOM tree
 ./build/vireo --headers --time https://en.wikipedia.org/wiki/Kestrel
 ./build/vireo --source example.com              # print the page source
+./build/vireo --no-js example.com               # don't run the page's scripts
+./build/vireo --js=script.js                    # run a JavaScript file
 ./build/vireo --style example.com               # print the styled tree (computed CSS)
 ./build/vireo --layout example.com              # print box positions and lines
 ./build/vireo tests/pages/hello.html            # local files work too
@@ -85,6 +87,7 @@ scroll_step = 60
 restore_session = true
 cookies = true           # long-lived cookies are kept in ~/.local/share/vireo/cookies
 history = true           # remember visited pages (~/.local/share/vireo/history)
+javascript = true        # run page scripts (QuickJS-ng)
 scale = auto             # high-DPI: auto asks the system, or e.g. 1.5 / 2
 download_dir =           # empty: your Downloads folder
 cache_size = 100         # MB of HTTP cache in ~/.cache/vireo/http (0 = off)
@@ -170,11 +173,19 @@ bottom and on `about:downloads`.
     filter and layered CSS variables (GitHub styling 551 -> 125 ms), styled trees
     3.4x smaller (shared inherited properties), lighter font caches
 
+19. **JavaScript** (in progress) run by QuickJS-ng (modern JavaScript, small and
+    fast to build); Vireo's DOM on top: inline and external scripts in order,
+    document/elements/text (querying, traversal, changes, innerHTML, attributes,
+    classList, dataset, style, form values, layout answers), events (listeners,
+    on* handlers and attributes, bubbling, preventDefault; clicks, typing, submit,
+    DOMContentLoaded, load), timers (setTimeout/setInterval, requestAnimationFrame
+    at up to 30 fps; background tabs once a second), location/navigation, storage,
+    URL, matchMedia, observers. About 2 MB more memory per page. Still to do: fetch
+    and XMLHttpRequest, module scripts, keeping localStorage between runs
+
 ### Next, in order
 
-19. **JavaScript**: our own engine (tokenizer, parser, interpreter, garbage
-    collector), then DOM bindings, events, timers and fetch; QuickJS as a fallback
-    if our engine can't keep up with real sites
+Nothing left on the roadmap after JavaScript; see the gaps below.
 
 ### Known gaps in what's done
 

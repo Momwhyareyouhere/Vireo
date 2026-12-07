@@ -1,0 +1,31 @@
+<!doctype html>
+<title>Script test</title>
+<style>
+  body { font-family: sans-serif; margin: 24px }
+  #status { padding: 10px; background: #eef; border-radius: 6px }
+  .done { background: #cfc !important }
+  button { font-size: 16px; padding: 8px 14px }
+</style>
+<p id=status>Waiting for JavaScript…</p>
+<p id=timer>timer: not yet</p>
+<ul id=list></ul>
+<p><button id=btn onclick="this.textContent = 'Clicked ' + (++window.clicks) + ' times'">Click me</button></p>
+<p><a id=link href="https://example.com/">A link that a script cancels</a> <span id=linkResult></span></p>
+<script>
+  window.clicks = 0;
+  document.addEventListener('DOMContentLoaded', () => {
+    const s = document.getElementById('status');
+    s.textContent = 'JavaScript is running in Vireo (QuickJS)';
+    s.classList.add('done');
+    for (const lang of ['C++', 'JavaScript', 'CSS']) {
+      const li = document.createElement('li');
+      li.textContent = lang;
+      document.getElementById('list').append(li);
+    }
+  });
+  setTimeout(() => { document.getElementById('timer').textContent = 'timer: fired after 300 ms'; }, 300);
+  document.getElementById('link').addEventListener('click', e => {
+    e.preventDefault();
+    document.getElementById('linkResult').textContent = '(navigation cancelled)';
+  });
+</script>

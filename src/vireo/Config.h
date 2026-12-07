@@ -18,6 +18,7 @@ struct Config {
     bool restoreSession = true;
     bool cookies = true;
     bool history = true; // remember visited pages
+    bool javascript = true; // run page scripts
     std::string downloadDir; // empty: the system's Downloads folder
     int cacheMegabytes = 100; // HTTP cache on disk; 0 turns it off
     float scale = 0; // UI and page scale for the screen; 0 = ask the system (auto)

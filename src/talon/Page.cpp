@@ -12,7 +12,7 @@
 
 #include "talon/html/Parser.h"
 #include "talon/paint/Gradient.h"
-#include "talon/js/Realm.h"
+#include "talon/script/Engine.h"
 #include "talon/script/DomBindings.h"
 #include "talon/net/Cookies.h"
 #include "talon/svg/Svg.h"
@@ -766,7 +766,16 @@ Page::Interaction Page::click(float x, float y, float scrollY)
     scrollY /= m_zoom;
     if (!m_forms)
         return {};
-    for (const dom::Node* n = hitNode(x, y, scrollY); n; n = n->parent()) {
+    const dom::Node* hit = hitNode(x, y, scrollY);
+    if (hit && m_bindings) {
+        const dom::Node* target = hit->isElement() ? hit : hit->parent();
+        if (target && !dispatchEvent(target, "click")) {
+            Interaction handled;
+            handled.prevented = true; // a script took care of it
+            return handled;
+        }
+    }
+    for (const dom::Node* n = hit; n; n = n->parent()) {
         if (!n->isElement())
             continue;
         const auto& e = static_cast<const dom::Element&>(*n);
@@ -820,6 +829,8 @@ Page::Interaction Page::activate(const dom::Element& control)
             auto& s = m_forms->state(control);
             s.checked = !s.checked;
             repaint();
+            dispatchEvent(&control, "input");
+            dispatchEvent(&control, "change");
             return { FormEffect::Changed };
         }
         if (type == "radio") {
@@ -836,6 +847,8 @@ Page::Interaction Page::activate(const dom::Element& control)
             }
             m_forms->state(control).checked = true;
             repaint();
+            dispatchEvent(&control, "input");
+            dispatchEvent(&control, "change");
             return { FormEffect::Changed };
         }
         if (type == "reset") {
@@ -851,7 +864,7 @@ Page::Interaction Page::activate(const dom::Element& control)
             if (!form)
                 return {};
             Interaction result { FormEffect::Submit };
-            result.request = submitForm(*form, &control);
+            result.request = submitWithEvent(*form, &control);
             std::string target = lower(control.hasAttribute("formtarget") ? attribute(control, "formtarget") : attribute(*form, "target"));
             result.newTab = target == "_blank";
             return result.request ? result : Interaction {};
@@ -888,7 +901,7 @@ Page::Interaction Page::activate(const dom::Element& control)
         }
         if ((type.empty() || type == "submit") && form) {
             Interaction result { FormEffect::Submit };
-            result.request = submitForm(*form, &control);
+            result.request = submitWithEvent(*form, &control);
             std::string target = lower(control.hasAttribute("formtarget") ? attribute(control, "formtarget") : attribute(*form, "target"));
             result.newTab = target == "_blank";
             return result.request ? result : Interaction {};
@@ -932,6 +945,7 @@ Page::Interaction Page::typeText(std::string_view text)
     s.value.insert(std::min(m_forms->caret, s.value.size()), clean);
     m_forms->caret += clean.size();
     repaint();
+    dispatchEvent(&control, "input");
     return { FormEffect::Changed };
 }
 
@@ -1004,7 +1018,7 @@ Page::Interaction Page::editKey(EditKey key)
         if (textFields > 1)
             return {}; // no button and several fields: the standard says no
         Interaction result { FormEffect::Submit };
-        result.request = submitForm(*form, nullptr);
+        result.request = submitWithEvent(*form, nullptr);
         result.newTab = lower(attribute(*form, "target")) == "_blank";
         return result.request ? result : Interaction {};
     }
@@ -1062,6 +1076,14 @@ void Page::chooseOption(const dom::Element& select, int index)
         m_forms->state(select).selected = index;
         repaint();
     }
+}
+
+// Scripts see a submit event first and can cancel it (preventDefault).
+std::optional<net::Request> Page::submitWithEvent(const dom::Element& form, const dom::Element* submitter)
+{
+    if (!dispatchEvent(&form, "submit"))
+        return std::nullopt;
+    return submitForm(form, submitter);
 }
 
 std::optional<net::Request> Page::submitForm(const dom::Element& form, const dom::Element* submitter) const
@@ -1852,20 +1874,13 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
     std::vector<const dom::Element*> scripts;
     collect(scripts);
 
-    m_realm = std::make_unique<js::Realm>();
-    m_realm->console = [url = m_response.url.serialize()](std::string_view level, std::string_view text) {
-        std::cerr << "[" << level << "] " << text << "\n";
+    m_engine = std::make_unique<script::Engine>();
+    m_engine->console = [](std::string_view level, std::string_view text) {
+        if (level == "error" || level == "warn")
+            std::cerr << "[" << level << "] " << text << "\n";
     };
     m_scriptHost = std::make_unique<PageScriptHost>(*this);
-    m_bindings = std::make_unique<script::DomBindings>(*m_realm, *m_document, *m_scriptHost);
-    js::Value documentWrapper = m_bindings->wrap(m_document.get());
-    auto setReadyState = [&](const char* state) {
-        js::Property p;
-        p.value = js::Value::string(state);
-        p.enumerable = false;
-        documentWrapper.asObject()->properties.set("\x01readyState", p);
-    };
-    setReadyState("loading");
+    m_bindings = std::make_unique<script::DomBindings>(*m_engine, *m_document, *m_scriptHost);
 
     // Run scripts in document order; scripts that scripts add run after.
     std::unordered_set<const dom::Element*> ran;
@@ -1906,8 +1921,8 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
                 source = textContent(*script);
                 name = "inline script";
             }
-            m_realm->beginTask();
-            auto result = m_realm->evaluate(source, name);
+            m_engine->beginTask();
+            auto result = m_engine->evaluate(source, name);
             if (!result)
                 std::cerr << "[error] " << result.error() << "\n";
         }
@@ -1920,11 +1935,37 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
                 scripts.push_back(e);
         }
     }
-    setReadyState("complete");
+    // DOMContentLoaded, load, then timers that are already due (pages
+    // often finish setting up in a setTimeout(..., 0)).
+    m_bindings->setReadyState("interactive");
+    m_bindings->setReadyState("complete");
+    for (int round = 0; round < 10; ++round) {
+        auto next = m_bindings->nextTimer();
+        if (!next || *next > 0)
+            break;
+        m_bindings->runTimers();
+    }
     m_forms->reindex();
     if (const dom::Element* title = findElement(*m_document, "title"))
         m_title = collapseWhitespace(textContent(*title));
 }
+
+std::expected<std::string, std::string> Page::evaluateScript(std::string_view source)
+{
+    if (!m_engine)
+        return std::unexpected("scripting is off");
+    m_engine->beginTask();
+    return m_engine->evaluate(source, "script", true);
+}
+
+bool Page::dispatchEvent(const dom::Node* target, const std::string& type)
+{
+    return !m_bindings || m_bindings->dispatch(target, type);
+}
+
+int Page::runTimers() { return m_bindings ? m_bindings->runTimers() : 0; }
+
+std::optional<double> Page::nextTimer() { return m_bindings ? m_bindings->nextTimer() : std::nullopt; }
 
 bool Page::afterScripts()
 {

@@ -52,6 +52,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(TURBOJPEG REQUIRED IMPORTED_TARGET libturbojpeg)
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
+find_package(qjs REQUIRED CONFIG) # QuickJS-ng: the JavaScript engine
 
 add_library(talon STATIC
     src/talon/dom/Node.cpp
@@ -62,17 +63,9 @@ add_library(talon STATIC
     src/talon/net/Http.cpp
     src/talon/net/Loader.cpp
     src/talon/net/Cache.cpp
-    src/talon/js/Parser.cpp
-    src/talon/js/Object.cpp
-    src/talon/js/Realm.cpp
-    src/talon/js/Interpreter.cpp
-    src/talon/js/Builtins.cpp
-    src/talon/js/BuiltinsText.cpp
-    src/talon/js/RegExp.cpp
-    src/talon/js/Fiber.cpp
-    src/talon/js/Promise.cpp
     src/talon/script/DomBindings.cpp
-    src/talon/script/DomApi.cpp
+    src/talon/script/DomScript.cpp
+    src/talon/script/Engine.cpp
     src/talon/net/Cookies.cpp
     src/talon/text/Encoding.cpp
     src/talon/css/Stylesheet.cpp
@@ -91,7 +84,7 @@ add_library(talon STATIC
 )
 target_include_directories(talon PUBLIC src)
 target_link_libraries(talon PUBLIC OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB Freetype::Freetype Fontconfig::Fontconfig
-    PNG::PNG GIF::GIF PkgConfig::TURBOJPEG PkgConfig::WEBP PkgConfig::HARFBUZZ)
+    PNG::PNG GIF::GIF PkgConfig::TURBOJPEG PkgConfig::WEBP PkgConfig::HARFBUZZ qjs)
 target_compile_options(talon PRIVATE ${VIREO_WARNINGS})
 
 # ---------------------------------------------------------------------------

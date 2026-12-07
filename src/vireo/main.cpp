@@ -13,7 +13,7 @@
 #include "BrowserWindow.h"
 #include "UrlInput.h"
 #include "talon/Page.h"
-#include "talon/js/Realm.h"
+#include "talon/script/Engine.h"
 #include "talon/dom/Node.h"
 
 namespace {
@@ -35,6 +35,7 @@ void printUsage(std::ostream& out)
            "  --style            print the styled tree (computed CSS)\n"
            "  --layout           print the layout tree (box positions and lines)\n"
            "  --js=FILE          run a JavaScript file (console output to stdout); - for stdin\n"
+           "  --no-js            don't run page scripts\n"
            "\n"
            "Other options:\n"
            "  --width=N          viewport width (default 1280)\n"
@@ -65,11 +66,13 @@ int runScript(const std::string& path)
         in << file.rdbuf();
         source = in.str();
     }
-    talon::js::Realm realm;
-    realm.console = [](std::string_view level, std::string_view text) {
+    talon::script::Engine engine;
+    engine.timeLimit = std::chrono::milliseconds(0); // a script run from the command line may take its time
+    engine.console = [](std::string_view level, std::string_view text) {
         (level == "error" || level == "warn" ? std::cerr : std::cout) << text << "\n";
     };
-    auto result = realm.evaluate(source, path == "-" ? "stdin" : path);
+    engine.beginTask();
+    auto result = engine.evaluate(source, path == "-" ? "stdin" : path);
     if (!result) {
         std::cerr << result.error() << "\n";
         return 1;
@@ -94,6 +97,10 @@ int main(int argc, char** argv)
         try {
             if (arg.starts_with("--js=")) {
                 return runScript(arg.substr(5));
+            }
+            if (arg == "--no-js") {
+                talon::Page::setScriptingEnabled(false);
+                continue;
             }
             if (arg == "-h" || arg == "--help") {
                 printUsage(std::cout);

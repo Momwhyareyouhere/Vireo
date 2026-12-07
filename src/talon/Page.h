@@ -13,11 +13,9 @@
 #include "talon/net/Loader.h"
 #include "talon/paint/DisplayList.h"
 
-namespace talon::js {
-class Realm;
-}
 namespace talon::script {
 class DomBindings;
+class Engine;
 }
 
 namespace talon {
@@ -140,6 +138,7 @@ public:
         FormEffect effect = FormEffect::None;
         std::optional<net::Request> request;   // Submit: what to load
         bool newTab = false;                   // Submit: target=_blank
+        bool prevented = false;                // a script cancelled the click (no default action)
         const dom::Element* select = nullptr;  // OpenSelect: show its options
     };
     enum class EditKey { Backspace, Delete, Left, Right, Home, End, Enter, Space, Up, Down };
@@ -182,7 +181,16 @@ public:
     // JavaScript runs in pages unless turned off (for every page from then on).
     static void setScriptingEnabled(bool enabled);
     static bool scriptingEnabled();
-    js::Realm* realm() { return m_realm.get(); }
+    // Runs JavaScript in the page (for tests and tools): the result as
+    // console.log shows it, strings quoted.
+    std::expected<std::string, std::string> evaluateScript(std::string_view source);
+    bool hasScripting() const { return m_engine != nullptr; }
+    // Fires an event (it bubbles); false if a script prevented the default.
+    bool dispatchEvent(const dom::Node* target, const std::string& type);
+    // Timers (setTimeout, setInterval, requestAnimationFrame): runs the due
+    // ones, and says when the next is due (ms).
+    int runTimers();
+    std::optional<double> nextTimer();
     // After scripts ran outside of loading (events, timers): restyles and
     // lays the page out again if they changed the document. True if so.
     bool afterScripts();
@@ -198,6 +206,7 @@ private:
     void runScripts(bool fetch, const net::LoadOptions& options);
     // Styles (and layout, if asked) up to date for a script's question.
     void flushForScripts(bool needLayout);
+    std::optional<net::Request> submitWithEvent(const dom::Element& form, const dom::Element* submitter);
 
     void build(Subresources subresources, const net::LoadOptions& options);
     void repaint();
@@ -238,14 +247,14 @@ private:
     Timings m_timings;
     bool m_quirksMode = false;
 
-    // Scripts. Declared last: destroyed first (bindings before the realm).
+    // Scripts. Declared last: destroyed first (bindings before the engine).
     net::CookieJar* m_cookieJar = nullptr;
     uint64_t m_styledVersion = 0;   // document version the styled tree reflects
     uint64_t m_renderedVersion = 0; // ... and the layout
     float m_scrollY = 0;
     std::optional<float> m_scrollRequest;
     std::optional<net::Request> m_navigation;
-    std::unique_ptr<js::Realm> m_realm;
+    std::unique_ptr<script::Engine> m_engine;
     std::unique_ptr<PageScriptHost> m_scriptHost;
     std::unique_ptr<script::DomBindings> m_bindings;
 };
