@@ -1,6 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <expected>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <optional>
 #include <string>
@@ -16,6 +20,7 @@
 namespace talon::script {
 class DomBindings;
 class Engine;
+struct FetchRequest;
 }
 
 namespace talon {
@@ -191,6 +196,13 @@ public:
     // ones, and says when the next is due (ms).
     int runTimers();
     std::optional<double> nextTimer();
+    // fetch()/XMLHttpRequest results that arrived: hands them to the page's
+    // scripts. How many.
+    int deliverFetches();
+    bool fetchesPending() const;
+    // Called (from another thread) when a request finishes, so the window
+    // wakes up to deliver it.
+    void setFetchWake(std::function<void()> wake);
     // After scripts ran outside of loading (events, timers): restyles and
     // lays the page out again if they changed the document. True if so.
     bool afterScripts();
@@ -257,6 +269,19 @@ private:
     std::unique_ptr<script::Engine> m_engine;
     std::unique_ptr<PageScriptHost> m_scriptHost;
     std::unique_ptr<script::DomBindings> m_bindings;
+
+    // Requests from scripts, running in the background.
+    struct FetchResult {
+        double id;
+        std::string json;
+    };
+    void startFetch(double id, const script::FetchRequest& request);
+    net::LoadOptions m_fetchOptions;
+    mutable std::mutex m_fetchMutex;
+    std::vector<FetchResult> m_fetchResults;
+    std::function<void()> m_fetchWake;
+    std::atomic<int> m_fetchRunning { 0 };
+    std::vector<std::jthread> m_fetchThreads; // last: stopped and joined first
 };
 
 } // namespace talon

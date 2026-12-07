@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <atomic>
+#include <cstdio>
 #include <cmath>
 #include <chrono>
 #include <thread>
@@ -1277,6 +1278,8 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     m_images = std::make_unique<PageImages>(m_response.url);
     m_forms = std::make_unique<PageForms>(*m_document);
     m_cookieJar = options.cookies;
+    m_fetchOptions.cookies = options.cookies;
+    m_fetchOptions.cache = options.cache;
     if (scriptingEnabled() && !m_imageDocument) {
         start = Clock::now();
         runScripts(subresources != Subresources::None, options);
@@ -1820,6 +1823,7 @@ public:
         if (m_page.m_cookieJar)
             m_page.m_cookieJar->store(m_page.m_response.url, cookie);
     }
+    void fetch(double id, const script::FetchRequest& request) override { m_page.startFetch(id, request); }
     void navigate(const net::URL& url, bool) override
     {
         net::Request request;
@@ -1939,15 +1943,241 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
     // often finish setting up in a setTimeout(..., 0)).
     m_bindings->setReadyState("interactive");
     m_bindings->setReadyState("complete");
-    for (int round = 0; round < 10; ++round) {
-        auto next = m_bindings->nextTimer();
-        if (!next || *next > 0)
-            break;
-        m_bindings->runTimers();
+    auto runDueTimers = [&] {
+        for (int round = 0; round < 10; ++round) {
+            auto next = m_bindings->nextTimer();
+            if (!next || *next > 0)
+                break;
+            m_bindings->runTimers();
+        }
+    };
+    runDueTimers();
+    // Requests the page made while loading (its content, often) get a few
+    // seconds to come back before the first render.
+    auto waitUntil = Clock::now() + std::chrono::seconds(3);
+    while ((fetchesPending() || deliverFetches() > 0) && Clock::now() < waitUntil && !options.stop.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (deliverFetches() > 0)
+            runDueTimers();
     }
     m_forms->reindex();
     if (const dom::Element* title = findElement(*m_document, "title"))
         m_title = collapseWhitespace(textContent(*title));
+}
+
+namespace {
+
+std::string jsonString(std::string_view s)
+{
+    std::string out = "\"";
+    for (char c : s) {
+        auto u = static_cast<unsigned char>(c);
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else if (u < 0x20) {
+            char buffer[8];
+            std::snprintf(buffer, sizeof buffer, "\\u%04x", u);
+            out += buffer;
+        } else {
+            out += c;
+        }
+    }
+    return out + "\"";
+}
+
+std::string originOf(const net::URL& url)
+{
+    if (url.scheme() != "http" && url.scheme() != "https")
+        return "null";
+    return url.scheme() + "://" + url.hostAndPort();
+}
+
+std::string lowerAscii(std::string s)
+{
+    for (char& c : s)
+        c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    return s;
+}
+
+// A "simple" request needs no CORS preflight (Fetch standard, 4.1).
+bool simpleRequest(const script::FetchRequest& r)
+{
+    if (r.method != "GET" && r.method != "HEAD" && r.method != "POST")
+        return false;
+    for (const auto& [name, value] : r.headers) {
+        std::string n = lowerAscii(name);
+        if (n == "accept" || n == "accept-language" || n == "content-language")
+            continue;
+        if (n == "content-type") {
+            std::string v = lowerAscii(value.substr(0, value.find(';')));
+            if (v == "application/x-www-form-urlencoded" || v == "multipart/form-data" || v == "text/plain")
+                continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+// Whether a cross-origin response lets `origin` read it.
+bool corsAllows(const net::Response& r, const std::string& origin, bool credentials)
+{
+    const std::string* allowOrigin = r.headers.get("Access-Control-Allow-Origin");
+    if (!allowOrigin)
+        return false;
+    if (*allowOrigin == "*")
+        return !credentials;
+    if (*allowOrigin != origin)
+        return false;
+    if (credentials) {
+        const std::string* allowCredentials = r.headers.get("Access-Control-Allow-Credentials");
+        return allowCredentials && *allowCredentials == "true";
+    }
+    return true;
+}
+
+} // namespace
+
+void Page::startFetch(double id, const script::FetchRequest& request)
+{
+    net::URL page = m_response.url;
+    net::LoadOptions options = m_fetchOptions;
+    ++m_fetchRunning;
+    // Finished threads are joined as new ones start.
+    m_fetchThreads.emplace_back([this, id, request, page, options](std::stop_token stop) mutable {
+        auto finish = [&](const std::string& json) {
+            {
+                std::lock_guard lock(m_fetchMutex);
+                m_fetchResults.push_back({ id, json });
+            }
+            --m_fetchRunning;
+            std::function<void()> wake;
+            {
+                std::lock_guard lock(m_fetchMutex);
+                wake = m_fetchWake;
+            }
+            if (wake)
+                wake();
+        };
+        auto fail = [&](const std::string& why) { finish("{\"error\":" + jsonString(why) + "}"); };
+        auto url = net::URL::parse(request.url, &page);
+        if (!url) {
+            fail("invalid URL");
+            return;
+        }
+        // Pages can't read local files (only other local files can).
+        if (url->scheme() == "file" && page.scheme() != "file") {
+            fail("not allowed to load local resource");
+            return;
+        }
+        if (url->scheme() != "http" && url->scheme() != "https" && url->scheme() != "file" && url->scheme() != "data") {
+            fail("unsupported URL scheme");
+            return;
+        }
+        std::string origin = originOf(page);
+        bool sameOrigin = originOf(*url) == origin && origin != "null";
+        if (url->scheme() == "file" && page.scheme() == "file")
+            sameOrigin = true;
+        bool credentials = request.credentials == "include" || (sameOrigin && request.credentials != "omit");
+        options.stop = stop;
+        if (!credentials)
+            options.cookies = nullptr;
+
+        net::Request http;
+        http.url = *url;
+        http.method = request.method;
+        http.body = request.body;
+        for (const auto& [name, value] : request.headers) {
+            std::string n = lowerAscii(name);
+            // Headers scripts may not set.
+            if (n == "host" || n == "cookie" || n == "origin" || n == "referer" || n == "connection" || n == "content-length" || n == "user-agent"
+                || n.starts_with("sec-") || n.starts_with("proxy-"))
+                continue;
+            http.headers.add(name, value);
+        }
+        if (!sameOrigin) {
+            http.headers.add("Origin", origin);
+            if (!simpleRequest(request)) {
+                // CORS preflight: ask first.
+                net::Request preflight;
+                preflight.url = *url;
+                preflight.method = "OPTIONS";
+                preflight.headers.add("Origin", origin);
+                preflight.headers.add("Access-Control-Request-Method", request.method);
+                std::string names;
+                for (const auto& [name, value] : request.headers)
+                    names += (names.empty() ? "" : ",") + lowerAscii(name);
+                if (!names.empty())
+                    preflight.headers.add("Access-Control-Request-Headers", names);
+                net::LoadOptions preflightOptions = options;
+                preflightOptions.cookies = nullptr;
+                preflightOptions.cache = nullptr;
+                auto answer = net::load(preflight, preflightOptions);
+                bool ok = answer && answer->status >= 200 && answer->status < 300 && corsAllows(*answer, origin, credentials);
+                if (ok) {
+                    const std::string* methods = answer->headers.get("Access-Control-Allow-Methods");
+                    ok = request.method == "GET" || request.method == "POST" || request.method == "HEAD"
+                        || (methods && (methods->find('*') != std::string::npos || methods->find(request.method) != std::string::npos));
+                }
+                if (!ok) {
+                    fail("CORS preflight did not allow the request to " + url->serialize());
+                    return;
+                }
+            }
+        }
+        auto response = net::load(http, options);
+        if (!response) {
+            fail(response.error());
+            return;
+        }
+        bool readable = originOf(response->url) == origin && origin != "null";
+        if (response->url.scheme() == "file" || response->url.scheme() == "data")
+            readable = true;
+        if (!readable && !corsAllows(*response, origin, credentials)) {
+            fail("CORS: " + response->url.serialize() + " doesn't allow this page to read it");
+            return;
+        }
+        std::string json = "{\"status\":" + std::to_string(response->status) + ",\"statusText\":" + jsonString(response->reason)
+            + ",\"url\":" + jsonString(response->url.serialize()) + ",\"headers\":[";
+        bool first = true;
+        for (const auto& h : response->headers.all()) {
+            if (lowerAscii(h.name) == "set-cookie")
+                continue; // never visible to scripts
+            json += (first ? "" : ",") + std::string("[") + jsonString(lowerAscii(h.name)) + "," + jsonString(h.value) + "]";
+            first = false;
+        }
+        json += "],\"body\":" + jsonString(response->body) + "}";
+        finish(json);
+    });
+}
+
+int Page::deliverFetches()
+{
+    std::vector<FetchResult> results;
+    {
+        std::lock_guard lock(m_fetchMutex);
+        results.swap(m_fetchResults);
+    }
+    if (results.empty() || !m_bindings)
+        return 0;
+    for (const auto& r : results)
+        m_bindings->fetchDone(r.id, r.json);
+    // Join threads that are done.
+    if (m_fetchRunning == 0)
+        m_fetchThreads.clear();
+    return static_cast<int>(results.size());
+}
+
+bool Page::fetchesPending() const
+{
+    std::lock_guard lock(m_fetchMutex);
+    return m_fetchRunning > 0 || !m_fetchResults.empty();
+}
+
+void Page::setFetchWake(std::function<void()> wake)
+{
+    std::lock_guard lock(m_fetchMutex);
+    m_fetchWake = std::move(wake);
 }
 
 std::expected<std::string, std::string> Page::evaluateScript(std::string_view source)

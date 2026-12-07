@@ -16,6 +16,15 @@
 // timers) are JavaScript, in DomScript.cpp.
 namespace talon::script {
 
+// A request from fetch() or XMLHttpRequest.
+struct FetchRequest {
+    std::string method = "GET";
+    std::string url;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    std::string credentials = "same-origin"; // omit, same-origin or include
+};
+
 // What the bindings need from the page around them.
 class ScriptHost {
 public:
@@ -36,6 +45,9 @@ public:
     virtual void setCookie(const std::string& cookie) = 0;
     // location.href = ..., location.reload()...
     virtual void navigate(const net::URL& url, bool replace) = 0;
+    // Starts a request in the background; the page hands the result to
+    // fetchDone() later.
+    virtual void fetch(double id, const FetchRequest& request) = 0;
 };
 
 class DomBindings {
@@ -46,6 +58,9 @@ public:
     // preventDefault().
     bool dispatch(const dom::Node* target, const std::string& type, bool bubbles = true);
     void setReadyState(const std::string& state);
+    // A request finished: `result` is JSON {status, statusText, url,
+    // headers: [[name, value]...], body} or {error}.
+    void fetchDone(double id, const std::string& result);
     // Runs the timers that are due; how many ran.
     int runTimers();
     // Milliseconds until the next timer is due, if any.

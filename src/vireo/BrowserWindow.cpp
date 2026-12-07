@@ -542,6 +542,7 @@ public:
         m_fonts = talon::layout::createSystemFontProvider();
         talon::Page::setScriptingEnabled(m_config.javascript);
         m_loadEvent = SDL_RegisterEvents(1);
+        m_fetchEvent = SDL_RegisterEvents(1);
         if (m_config.cookies && !std::getenv("VIREO_SNAPSHOT"))
             m_cookies.deserialize(readFile(cookiesPath()));
         m_keepLibrary = !std::getenv("VIREO_SNAPSHOT") || std::getenv("VIREO_SNAPSHOT_LIBRARY");
@@ -1192,6 +1193,14 @@ private:
         t.page = std::move(page);
         t.pageFonts = std::move(fonts);
         fit(t);
+        Uint32 fetchEvent = m_fetchEvent;
+        t.page->setFetchWake([fetchEvent] { // from a request's thread: wake the event loop
+            SDL_Event wake {};
+            wake.type = fetchEvent;
+            SDL_PushEvent(&wake);
+        });
+        if (t.page->deliverFetches() > 0) // finished after loading, before the page was shown
+            t.page->afterScripts();
         if (auto navigation = t.page->takeNavigation()) { // a JavaScript redirect while loading
             load(t, *navigation, historyTarget);
             return;
@@ -1574,6 +1583,13 @@ private:
     {
         if (event.type == m_loadEvent) {
             onLoadEvent(event.user.data1);
+            return true;
+        }
+        if (event.type == m_fetchEvent) { // a script's request finished
+            for (auto& t : m_tabs) {
+                if (t->page && t->page->deliverFetches() > 0)
+                    afterPageScripts(*t);
+            }
             return true;
         }
         switch (event.type) {
@@ -2369,14 +2385,7 @@ private:
             return false;
         if (std::any_of(m_tabs.begin(), m_tabs.end(), [](const auto& t) { return t->loading() || !t->page; }))
             return false;
-        // VIREO_SNAPSHOT_WAIT=ms: let timers run for a while first.
-        if (const char* wait = std::getenv("VIREO_SNAPSHOT_WAIT")) {
-            auto now = std::chrono::steady_clock::now();
-            if (m_snapshotReadySince == std::chrono::steady_clock::time_point {})
-                m_snapshotReadySince = now;
-            if (now - m_snapshotReadySince < std::chrono::milliseconds(std::atoi(wait)))
-                return false;
-        }
+
         if (const char* text = std::getenv("VIREO_SNAPSHOT_TYPE"); text && !m_snapshotTypeDone && tab().page) {
             m_snapshotTypeDone = true;
             while (tab().page->focusNextControl(true) && !tab().page->focusedControlTakesText()) {
@@ -2417,6 +2426,15 @@ private:
                     writeFile(out, tab().page ? tab().page->selectedText() : "");
             }
         }
+        // VIREO_SNAPSHOT_WAIT=ms: after the actions above, let timers and
+        // requests run for a while.
+        if (const char* wait = std::getenv("VIREO_SNAPSHOT_WAIT")) {
+            auto now = std::chrono::steady_clock::now();
+            if (m_snapshotReadySince == std::chrono::steady_clock::time_point {})
+                m_snapshotReadySince = now;
+            if (now - m_snapshotReadySince < std::chrono::milliseconds(std::atoi(wait)))
+                return false;
+        }
         render();
         m_canvas.writePng(path);
         return true;
@@ -2444,6 +2462,7 @@ private:
     UiCanvas m_ui { m_canvas, m_scale };
     bool m_dirty = true;
     Uint32 m_loadEvent = 0;
+    Uint32 m_fetchEvent = 0;
 
     std::vector<std::unique_ptr<Tab>> m_tabs;
     size_t m_active = 0;

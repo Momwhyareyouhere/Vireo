@@ -180,8 +180,10 @@ bottom and on `about:downloads`.
     on* handlers and attributes, bubbling, preventDefault; clicks, typing, submit,
     DOMContentLoaded, load), timers (setTimeout/setInterval, requestAnimationFrame
     at up to 30 fps; background tabs once a second), location/navigation, storage,
-    URL, matchMedia, observers. About 2 MB more memory per page. Still to do: fetch
-    and XMLHttpRequest, module scripts, keeping localStorage between runs
+    URL, matchMedia, observers, fetch and XMLHttpRequest (background threads; same-
+    origin rules and CORS with preflights, cookies only where allowed; requests made
+    while loading get 3 seconds before the first render). About 2 MB more memory per
+    page. Still to do: module scripts, keeping localStorage between runs
 
 ### Next, in order
 

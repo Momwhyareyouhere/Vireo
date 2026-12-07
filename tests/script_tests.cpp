@@ -4,6 +4,10 @@
 
 #include <thread>
 
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include "talon/Page.h"
 
 using namespace talon;
@@ -46,6 +50,108 @@ std::string eval(Page& page, const std::string& source)
 {
     auto result = page.evaluateScript(source);
     return result ? *result : "ERROR " + result.error();
+}
+
+// A small HTTP server for fetch tests. Paths:
+//   /data.json   JSON (same origin as the page)
+//   /open        readable from any origin (Access-Control-Allow-Origin: *)
+//   /closed      no CORS headers
+//   /echo        echoes method, a header and the body; allows PUT after a preflight
+class FetchServer {
+public:
+    FetchServer()
+    {
+        m_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(m_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in address {};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ::bind(m_fd, reinterpret_cast<sockaddr*>(&address), sizeof address);
+        ::listen(m_fd, 16);
+        socklen_t length = sizeof address;
+        ::getsockname(m_fd, reinterpret_cast<sockaddr*>(&address), &length);
+        port = ntohs(address.sin_port);
+        m_thread = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                int client = ::accept(m_fd, nullptr, nullptr);
+                if (client < 0)
+                    return;
+                std::string request;
+                char buffer[4096];
+                size_t headerEnd = std::string::npos, contentLength = 0;
+                while (true) {
+                    ssize_t n = ::recv(client, buffer, sizeof buffer, 0);
+                    if (n <= 0)
+                        break;
+                    request.append(buffer, static_cast<size_t>(n));
+                    if (headerEnd == std::string::npos && (headerEnd = request.find("\r\n\r\n")) != std::string::npos) {
+                        size_t cl = request.find("Content-Length: ");
+                        if (cl != std::string::npos && cl < headerEnd)
+                            contentLength = std::stoul(request.substr(cl + 16));
+                    }
+                    if (headerEnd != std::string::npos && request.size() >= headerEnd + 4 + contentLength)
+                        break;
+                }
+                std::string method = request.substr(0, request.find(' '));
+                size_t pathStart = request.find(' ') + 1;
+                std::string path = request.substr(pathStart, request.find(' ', pathStart) - pathStart);
+                std::string body = headerEnd == std::string::npos ? "" : request.substr(headerEnd + 4);
+                std::string lowerRequest = request; // header names are case-insensitive
+                for (char& c : lowerRequest)
+                    c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+                auto header = [&](std::string name) {
+                    for (char& c : name)
+                        c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+                    size_t at = lowerRequest.find("\r\n" + name + ": ");
+                    if (at == std::string::npos || at > headerEnd)
+                        return std::string();
+                    size_t start = at + name.size() + 4;
+                    return request.substr(start, request.find("\r\n", start) - start);
+                };
+                std::string extra, out;
+                if (path == "/data.json") {
+                    out = "{\"items\":[\"a\",\"b\"]}";
+                    extra = "Content-Type: application/json\r\n";
+                } else if (path == "/open") {
+                    out = "open data";
+                    extra = "Access-Control-Allow-Origin: *\r\n";
+                } else if (path == "/closed") {
+                    out = "secret";
+                } else if (path == "/echo") {
+                    extra = "Access-Control-Allow-Origin: " + header("Origin") + "\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: x-test\r\n";
+                    out = method + " " + header("X-Test") + " " + body;
+                    if (method == "OPTIONS")
+                        ++preflights;
+                }
+                std::string reply = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(out.size()) + "\r\n" + extra + "Connection: close\r\n\r\n" + out;
+                ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+                ::close(client);
+            }
+        });
+    }
+    ~FetchServer()
+    {
+        m_thread.request_stop();
+        ::shutdown(m_fd, SHUT_RDWR);
+        ::close(m_fd);
+    }
+    int port = 0;
+    std::atomic<int> preflights { 0 };
+
+private:
+    int m_fd = -1;
+    std::jthread m_thread;
+};
+
+std::unique_ptr<Page> pageAt(const std::string& url, const std::string& html)
+{
+    net::Response response;
+    response.url = *net::URL::parse(url);
+    response.status = 200;
+    response.headers.add("Content-Type", "text/html");
+    response.body = "<!doctype html><body>" + html;
+    return Page::fromResponse(std::move(response), fonts, { 800, 600 }, Page::Subresources::None);
 }
 
 std::string bodyText(Page& page) { return eval(page, "document.body.textContent"); }
@@ -202,6 +308,50 @@ int main()
         auto nav = pageFrom("<p>redirecting</p><script>location.href = '/elsewhere'</script>");
         auto target = nav->takeNavigation();
         expect("JavaScript redirects are requested", target && target->url.serialize() == "https://test.example/elsewhere");
+    }
+
+    // --- fetch and XMLHttpRequest ---
+    {
+        FetchServer server;
+        std::string same = "http://127.0.0.1:" + std::to_string(server.port);
+        std::string other = "http://localhost:" + std::to_string(server.port); // another origin
+        auto fp = pageAt(same + "/page.html", "<ul id=list></ul><script>"
+            "var results = {};"
+            "fetch('/data.json').then(r => r.json()).then(d => { results.json = d.items; for (const i of d.items) { const li = document.createElement('li'); li.textContent = i; document.getElementById('list').append(li) } });"
+            "fetch('" + other + "/open').then(r => r.text()).then(t => results.open = t);"
+            "fetch('" + other + "/closed').then(r => r.text(), e => results.closed = e.name);"
+            "fetch('/echo', { method: 'POST', body: 'hello', headers: { 'X-Test': 'yes' } }).then(r => r.text()).then(t => results.post = t);"
+            "fetch('" + other + "/echo', { method: 'PUT', body: 'x', headers: { 'X-Test': 'cors' } }).then(r => r.text()).then(t => results.put = t);"
+            "fetch('/data.json').then(r => [r.ok, r.status, r.headers.get('Content-Type')]).then(v => results.meta = v);"
+            "const xhr = new XMLHttpRequest(); xhr.open('GET', '/data.json'); xhr.responseType = 'json';"
+            "xhr.onload = () => results.xhr = [xhr.status, xhr.readyState, xhr.response.items.length]; xhr.send();"
+            "fetch('file:///etc/passwd').catch(e => results.file = e.name);"
+            "</script>");
+        expectEqual("fetch during load: JSON", eval(*fp, "results.json"), "[ 'a', 'b' ]");
+        expectEqual("the page shows what it fetched", eval(*fp, "document.querySelectorAll('#list li').length"), "2");
+        bool drawn = false;
+        for (const auto& item : fp->displayList().items)
+            drawn = drawn || item.text == "a";
+        expect("and it's rendered", drawn);
+        expectEqual("cross-origin with CORS", eval(*fp, "results.open"), "'open data'");
+        expectEqual("cross-origin without CORS is refused", eval(*fp, "results.closed"), "'TypeError'");
+        expectEqual("POST with a body and a header", eval(*fp, "results.post"), "'POST yes hello'");
+        expectEqual("cross-origin PUT after a preflight", eval(*fp, "results.put"), "'PUT cors x'");
+        expect("the preflight was sent", server.preflights >= 1);
+        expectEqual("Response basics", eval(*fp, "results.meta"), "[ true, 200, 'application/json' ]");
+        expectEqual("XMLHttpRequest", eval(*fp, "results.xhr"), "[ 200, 4, 2 ]");
+        expectEqual("pages can't read local files", eval(*fp, "results.file"), "'TypeError'");
+
+        // After loading: results arrive through deliverFetches().
+        eval(*fp, "results.later = null; fetch('/data.json').then(r => r.json()).then(d => results.later = d.items.length)");
+        for (int i = 0; i < 200 && fp->fetchesPending(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            fp->deliverFetches();
+        }
+        fp->deliverFetches();
+        expectEqual("fetch after loading", eval(*fp, "results.later"), "2");
+        expectEqual("Headers", eval(*fp, "const h = new Headers({ 'Content-Type': 'a' }); h.append('x', '1'); h.append('X', '2'); [h.get('content-type'), h.get('x')]"), "[ 'a', '1, 2' ]");
+        expectEqual("FormData", eval(*fp, "const fd = new FormData(); fd.append('a', 1); fd.append('a', 2); fd.getAll('a')"), "[ '1', '2' ]");
     }
 
     // --- Errors don't stop the page ---

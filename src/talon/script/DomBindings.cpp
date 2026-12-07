@@ -610,6 +610,34 @@ NATIVE(nPage)
     return JS_UNDEFINED;
 }
 
+// fetch(id, method, url, [[name, value]...], body, credentials)
+NATIVE(nFetch)
+{
+    FetchRequest request;
+    double id = num(ctx, arg(argc, argv, 0));
+    request.method = str(ctx, arg(argc, argv, 1));
+    request.url = str(ctx, arg(argc, argv, 2));
+    JSValueConst headers = arg(argc, argv, 3);
+    if (JS_IsArray(headers)) {
+        int64_t length = 0;
+        JS_GetLength(ctx, headers, &length);
+        for (int64_t i = 0; i < length; ++i) {
+            JSValue pair = JS_GetPropertyInt64(ctx, headers, i);
+            JSValue name = JS_GetPropertyUint32(ctx, pair, 0), value = JS_GetPropertyUint32(ctx, pair, 1);
+            request.headers.push_back({ str(ctx, name), str(ctx, value) });
+            JS_FreeValue(ctx, name);
+            JS_FreeValue(ctx, value);
+            JS_FreeValue(ctx, pair);
+        }
+    }
+    if (!JS_IsUndefined(arg(argc, argv, 4)) && !JS_IsNull(arg(argc, argv, 4)))
+        request.body = str(ctx, argv[4]);
+    if (argc > 5)
+        request.credentials = str(ctx, argv[5]);
+    bindings(ctx).host().fetch(id, request);
+    return JS_UNDEFINED;
+}
+
 #undef NATIVE
 
 } // namespace
@@ -630,7 +658,7 @@ DomBindings::DomBindings(Engine& engine, dom::Document& document, ScriptHost& ho
                             Entry { "insert", nInsert, 3 }, Entry { "remove", nRemove, 1 }, Entry { "create", nCreate, 2 }, Entry { "clone", nClone, 2 },
                             Entry { "html", nHtml, 2 }, Entry { "setHtml", nSetHtml, 3 }, Entry { "query", nQuery, 3 }, Entry { "byId", nById, 2 }, Entry { "matches", nMatches, 2 },
                             Entry { "box", nBox, 1 }, Entry { "computed", nComputed, 2 }, Entry { "control", nControl, 3 }, Entry { "resolve", nResolve, 2 },
-                            Entry { "urlParts", nUrlParts, 1 }, Entry { "page", nPage, 2 } })
+                            Entry { "urlParts", nUrlParts, 1 }, Entry { "page", nPage, 2 }, Entry { "fetch", nFetch, 6 } })
         JS_SetPropertyStr(ctx, native, e.name, JS_NewCFunction(ctx, e.fn, e.name, e.length));
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyStr(ctx, global, "__native", native);
@@ -694,6 +722,12 @@ bool DomBindings::dispatch(const dom::Node* target, const std::string& type, boo
 }
 
 void DomBindings::setReadyState(const std::string& state) { callHook("readyState", state); }
+
+void DomBindings::fetchDone(double id, const std::string& result)
+{
+    m_engine.beginTask();
+    callHook("fetchDone", result, id);
+}
 
 int DomBindings::runTimers()
 {
