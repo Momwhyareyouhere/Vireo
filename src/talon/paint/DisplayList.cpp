@@ -149,13 +149,26 @@ public:
         m_list.width = margin.width;
         m_list.height = margin.bottom();
         paintBox(root);
+        paintPositioned();
+    }
 
-        // Positioned boxes paint above the normal flow, lowest z-index first.
+private:
+    using Rect = layout::Rect;
+
+    // Positioned boxes paint above the normal flow, lowest z-index first.
+    // A box with a z-index is a stacking context: its own positioned
+    // descendants paint right after it, inside it, not among its siblings.
+    void paintPositioned(int depth = 0)
+    {
         while (!m_deferred.empty()) {
             auto batch = std::move(m_deferred);
             m_deferred.clear();
             std::stable_sort(batch.begin(), batch.end(), [](const Deferred& a, const Deferred& b) { return a.zIndex < b.zIndex; });
             for (const Deferred& d : batch) {
+                bool context = d.stackingContext && depth < 64;
+                std::vector<Deferred> outer;
+                if (context)
+                    outer = std::exchange(m_deferred, {});
                 m_opacity = d.opacity;
                 m_inFixed = d.fixed;
                 for (const Rect& clip : d.clips)
@@ -165,12 +178,13 @@ public:
                 paintBox(*d.box);
                 for (size_t i = 0; i < d.clips.size(); ++i)
                     popClip();
+                if (context) {
+                    paintPositioned(depth + 1); // what it contains
+                    m_deferred = std::move(outer);
+                }
             }
         }
     }
-
-private:
-    using Rect = layout::Rect;
 
     static uint8_t blendOverWhite(uint8_t c, uint8_t a) { return static_cast<uint8_t>((c * a + 255 * (255 - a)) / 255); }
 
@@ -354,7 +368,8 @@ private:
         const std::string& position = prop(s, "position");
         bool positioned = !position.empty() && position != "static";
         if (positioned && &box != m_painting) {
-            Deferred d { &box, zIndex(s), m_opacity, m_inFixed || box.fixed, {}, m_containerBottom };
+            const std::string& z = prop(s, "z-index");
+            Deferred d { &box, zIndex(s), m_opacity, m_inFixed || box.fixed, {}, m_containerBottom, !z.empty() && z != "auto" };
             // In-flow (relative/sticky) boxes stay inside their ancestors' clips;
             // absolute ones usually escape them, so drop those clips.
             if (position == "relative" || position == "sticky")
@@ -894,6 +909,7 @@ private:
         bool fixed;
         std::vector<Rect> clips;
         float containerBottom = 0;
+        bool stackingContext = false; // has a z-index
     };
     std::vector<Deferred> m_deferred;
     const LayoutBox* m_painting = nullptr; // the deferred box being painted now

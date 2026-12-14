@@ -157,6 +157,8 @@ public:
     StyleResolver(); // starts with the built-in default stylesheet
 
     void addStylesheet(Stylesheet sheet, Origin origin = Origin::Author);
+    // A parsed sheet shared with others (the page keeps them to rebuild).
+    void addStylesheet(std::shared_ptr<const Stylesheet> sheet, Origin origin = Origin::Author);
 
     std::unique_ptr<StyledNode> resolve(const dom::Document& document) const;
 
@@ -221,7 +223,7 @@ private:
     mutable std::vector<std::unique_ptr<dom::Element>> m_generated;
     void index(const Rule& rule, Origin origin);
 
-    std::vector<std::unique_ptr<Stylesheet>> m_sheets;
+    std::vector<std::shared_ptr<const Stylesheet>> m_sheets;
     size_t m_ruleCount = 0;
 
     // Rules bucketed by the rightmost id / class / tag of their selector, so

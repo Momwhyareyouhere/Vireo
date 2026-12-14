@@ -682,7 +682,10 @@ class Document extends Node {
   get referrer() { return ''; }
   get domain() { return location.hostname; }
   get currentScript() { return currentScript; }
-  get implementation() { return { hasFeature: () => true, createHTMLDocument: () => document }; }
+  get implementation() {
+    return { hasFeature: () => true, createHTMLDocument: title => createDetachedDocument(title),
+      createDocument: () => createDetachedDocument(), createDocumentType: (name, publicId, systemId) => null };
+  }
   get fonts() { return { ready: Promise.resolve(), load: () => Promise.resolve([]), check: () => true, addEventListener() {}, forEach() {} }; }
   getElementById(id) { return wrap(N.byId(this[H], String(id))); }
   getElementsByName(name) { return this.querySelectorAll('[name="' + String(name).replace(/"/g, '\\"') + '"]'); }
@@ -696,11 +699,8 @@ class Document extends Node {
     return { setStart() {}, setEnd() {}, selectNode() {}, selectNodeContents() {}, collapse() {}, getBoundingClientRect: () => new DOMRect(),
       getClientRects: () => [], createContextualFragment: html => { const f = document.createDocumentFragment(); const d = document.createElement('div'); d.innerHTML = html; f.append(...d.childNodes); return f; } };
   }
-  createTreeWalker(root) {
-    const all = [root, ...root.querySelectorAll('*')];
-    let i = 0;
-    return { root, currentNode: root, nextNode() { i++; return this.currentNode = all[i] || null; } };
-  }
+  createTreeWalker(root, whatToShow = 0xFFFFFFFF, filter = null) { return new TreeWalker(root, whatToShow, filter); }
+  createNodeIterator(root, whatToShow = 0xFFFFFFFF, filter = null) { return new NodeIterator(root, whatToShow, filter); }
   hasFocus() { return true; }
   getSelection() { return g.getSelection(); }
   elementFromPoint() { return null; }
@@ -917,6 +917,37 @@ g.open = () => null;
 g.close = () => {};
 g.focus = () => {};
 g.blur = () => {};
+// MessageChannel: two ports; a message arrives as a task (React's
+// scheduler queues its work this way).
+g.MessagePort = class MessagePort extends EventTarget {
+  constructor() { super(); this.onmessage = null; this.onmessageerror = null; hidden(this, '_other', null); hidden(this, '_closed', false); }
+  postMessage(data) {
+    const target = this._other;
+    if (!target || this._closed) return;
+    data = structuredClone(data);
+    setTimeout(() => {
+      if (target._closed) return;
+      const e = new MessageEvent('message', { data });
+      if (typeof target.onmessage === 'function') { try { target.onmessage.call(target, e); } catch (err) { report(err); } }
+      target.dispatchEvent(e);
+    }, 0);
+  }
+  start() {}
+  close() { this._closed = true; }
+};
+g.MessageChannel = class MessageChannel {
+  constructor() {
+    this.port1 = new MessagePort();
+    this.port2 = new MessagePort();
+    this.port1._other = this.port2;
+    this.port2._other = this.port1;
+  }
+};
+g.BroadcastChannel = class BroadcastChannel extends EventTarget {
+  constructor(name) { super(); this.name = String(name); this.onmessage = null; }
+  postMessage() {}
+  close() {}
+};
 g.postMessage = (data, origin) => setTimeout(() => dispatch(g, new MessageEvent('message', { data, origin: location.origin, source: g })), 0);
 g.reportError = report;
 
@@ -1002,6 +1033,162 @@ g.cancelAnimationFrame = id => { timers.delete(id); };
 g.requestIdleCallback = fn => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 10 }), 1, [], false);
 g.cancelIdleCallback = id => { timers.delete(id); };
 
+// --- Documents apart from the page (createHTMLDocument, DOMParser) ---
+// A separate tree: nothing in it is shown, loaded or run.
+function createDetachedDocument(title) {
+  const root = N.create('fragment');
+  const doc = Object.create(Document.prototype);
+  hidden(doc, H, root);
+  for (const [k, v] of [['nodeType', 9], ['nodeName', '#document'], ['defaultView', null], ['readyState', 'complete'], ['currentScript', null], ['activeElement', null]])
+    Object.defineProperty(doc, k, { value: v });
+  cache.set(root, doc);
+  const html = document.createElement('html');
+  html.append(document.createElement('head'), document.createElement('body'));
+  doc.appendChild(html);
+  if (title !== undefined) doc.title = title;
+  return doc;
+}
+g.DOMParser = class DOMParser {
+  parseFromString(text, type = 'text/html') {
+    const doc = createDetachedDocument();
+    text = String(text);
+    const head = /<head[^>]*>([\s\S]*?)<\/head>/i.exec(text);
+    if (head) { doc.head.innerHTML = head[1]; text = text.replace(head[0], ''); }
+    const body = /<body[^>]*>([\s\S]*)<\/body>/i.exec(text);
+    doc.body.innerHTML = body ? body[1] : text.replace(/<!doctype[^>]*>|<\/?html[^>]*>/gi, '');
+    return doc;
+  }
+};
+g.XMLSerializer = class XMLSerializer { serializeToString(node) { return node.nodeType === 9 ? node.documentElement.outerHTML : node.outerHTML ?? node.textContent; } };
+
+// --- TreeWalker, NodeIterator ---
+g.NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 0x1,
+  SHOW_ATTRIBUTE: 0x2, SHOW_TEXT: 0x4, SHOW_CDATA_SECTION: 0x8, SHOW_PROCESSING_INSTRUCTION: 0x40, SHOW_COMMENT: 0x80,
+  SHOW_DOCUMENT: 0x100, SHOW_DOCUMENT_TYPE: 0x200, SHOW_DOCUMENT_FRAGMENT: 0x400 };
+// 1 accept, 2 reject (skip the subtree too), 3 skip (just this node)
+function acceptNode(walker, node) {
+  if (!(walker.whatToShow & (1 << (node.nodeType - 1)))) return 3;
+  const f = walker.filter;
+  if (!f) return 1;
+  return Number(typeof f === 'function' ? f(node) : f.acceptNode(node)) || 1;
+}
+class TreeWalker {
+  constructor(root, whatToShow, filter) { this.root = root; this.whatToShow = whatToShow >>> 0; this.filter = filter; this.currentNode = root; }
+  parentNode() {
+    for (let n = this.currentNode; n && n !== this.root;) {
+      n = n.parentNode;
+      if (n && acceptNode(this, n) === 1) return this.currentNode = n;
+    }
+    return null;
+  }
+  _child(first) {
+    let n = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+    while (n) {
+      const r = acceptNode(this, n);
+      if (r === 1) return this.currentNode = n;
+      if (r === 3) { const c = first ? n.firstChild : n.lastChild; if (c) { n = c; continue; } }
+      while (n) {
+        const sib = first ? n.nextSibling : n.previousSibling;
+        if (sib) { n = sib; break; }
+        const p = n.parentNode;
+        if (!p || p === this.root || p === this.currentNode) return null;
+        n = p;
+      }
+    }
+    return null;
+  }
+  firstChild() { return this._child(true); }
+  lastChild() { return this._child(false); }
+  _sibling(next) {
+    let n = this.currentNode;
+    if (n === this.root) return null;
+    while (true) {
+      let sib = next ? n.nextSibling : n.previousSibling;
+      while (sib) {
+        n = sib;
+        const r = acceptNode(this, n);
+        if (r === 1) return this.currentNode = n;
+        sib = next ? n.firstChild : n.lastChild;
+        if (r === 2 || !sib) sib = next ? n.nextSibling : n.previousSibling;
+      }
+      n = n.parentNode;
+      if (!n || n === this.root || acceptNode(this, n) === 1) return null;
+    }
+  }
+  nextSibling() { return this._sibling(true); }
+  previousSibling() { return this._sibling(false); }
+  previousNode() {
+    let n = this.currentNode;
+    while (n !== this.root) {
+      let sib = n.previousSibling;
+      while (sib) {
+        n = sib;
+        let r = acceptNode(this, n);
+        while (r !== 2 && n.lastChild) { n = n.lastChild; r = acceptNode(this, n); }
+        if (r === 1) return this.currentNode = n;
+        sib = n.previousSibling;
+      }
+      if (n === this.root || !n.parentNode) return null;
+      n = n.parentNode;
+      if (acceptNode(this, n) === 1) return this.currentNode = n;
+    }
+    return null;
+  }
+  nextNode() {
+    let n = this.currentNode, r = 1;
+    while (true) {
+      while (r !== 2 && n.firstChild) {
+        n = n.firstChild;
+        r = acceptNode(this, n);
+        if (r === 1) return this.currentNode = n;
+      }
+      let next = null;
+      for (let t = n; t && t !== this.root; t = t.parentNode) {
+        if (t.nextSibling) { next = t.nextSibling; break; }
+      }
+      if (!next) return null;
+      n = next;
+      r = acceptNode(this, n);
+      if (r === 1) return this.currentNode = n;
+    }
+  }
+}
+g.TreeWalker = TreeWalker;
+class NodeIterator {
+  constructor(root, whatToShow, filter) {
+    this.root = root; this.whatToShow = whatToShow >>> 0; this.filter = filter;
+    this.referenceNode = root; this.pointerBeforeReferenceNode = true;
+  }
+  _following(n) {
+    if (n.firstChild) return n.firstChild;
+    for (let t = n; t && t !== this.root; t = t.parentNode) if (t.nextSibling) return t.nextSibling;
+    return null;
+  }
+  _preceding(n) {
+    if (n === this.root) return null;
+    let p = n.previousSibling;
+    if (!p) return n.parentNode;
+    while (p.lastChild) p = p.lastChild;
+    return p;
+  }
+  nextNode() {
+    let n = this.referenceNode, before = this.pointerBeforeReferenceNode;
+    while (true) {
+      if (!before) { n = this._following(n); if (!n) return null; } else before = false;
+      if (acceptNode(this, n) === 1) { this.referenceNode = n; this.pointerBeforeReferenceNode = false; return n; }
+    }
+  }
+  previousNode() {
+    let n = this.referenceNode, before = this.pointerBeforeReferenceNode;
+    while (true) {
+      if (before) { n = this._preceding(n); if (!n) return null; } else before = true;
+      if (acceptNode(this, n) === 1) { this.referenceNode = n; this.pointerBeforeReferenceNode = true; return n; }
+    }
+  }
+  detach() {}
+}
+g.NodeIterator = NodeIterator;
+
 // --- observers and other constructors ---
 // IntersectionObserver reports everything as visible right away, so
 // lazy-loading code loads its images.
@@ -1017,7 +1204,51 @@ g.IntersectionObserver = class IntersectionObserver {
   }
   unobserve() {} disconnect() {} takeRecords() { return []; }
 };
-for (const name of ['MutationObserver', 'ResizeObserver', 'PerformanceObserver', 'ReportingObserver'])
+// ResizeObserver: reports a target's size when observed, then whenever a
+// layout changes it (the page calls __vireo.layoutChanged after layout).
+const resizeObservers = new Set();
+let resizeCheckQueued = false;
+function checkResizes() {
+  resizeCheckQueued = false;
+  for (const observer of [...resizeObservers]) {
+    const entries = [];
+    for (const [target, last] of observer._targets) {
+      if (!target.isConnected) continue;
+      const r = target.getBoundingClientRect();
+      const cs = getComputedStyle(target);
+      const px = v => parseFloat(v) || 0;
+      const width = Math.max(0, r.width - px(cs.paddingLeft) - px(cs.paddingRight) - px(cs.borderLeftWidth) - px(cs.borderRightWidth));
+      const height = Math.max(0, r.height - px(cs.paddingTop) - px(cs.paddingBottom) - px(cs.borderTopWidth) - px(cs.borderBottomWidth));
+      if (last && last.width === width && last.height === height) continue;
+      observer._targets.set(target, { width, height });
+      const contentRect = { x: px(cs.paddingLeft), y: px(cs.paddingTop), width, height, top: px(cs.paddingTop), left: px(cs.paddingLeft),
+        right: px(cs.paddingLeft) + width, bottom: px(cs.paddingTop) + height, toJSON() { return this; } };
+      entries.push({ target, contentRect, contentBoxSize: [{ inlineSize: width, blockSize: height }],
+        borderBoxSize: [{ inlineSize: r.width, blockSize: r.height }], devicePixelContentBoxSize: [{ inlineSize: width, blockSize: height }] });
+    }
+    if (entries.length) { try { observer._callback(entries, observer); } catch (e) { report(e); } }
+  }
+}
+function queueResizeCheck() {
+  if (resizeCheckQueued) return;
+  resizeCheckQueued = true;
+  setTimeout(checkResizes, 0);
+}
+g.ResizeObserver = class ResizeObserver {
+  constructor(callback) {
+    if (typeof callback !== 'function') throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.");
+    hidden(this, '_callback', callback);
+    hidden(this, '_targets', new Map());
+  }
+  observe(target) {
+    if (!this._targets.has(target)) this._targets.set(target, null);
+    resizeObservers.add(this);
+    queueResizeCheck();
+  }
+  unobserve(target) { this._targets.delete(target); if (!this._targets.size) resizeObservers.delete(this); }
+  disconnect() { this._targets.clear(); resizeObservers.delete(this); }
+};
+for (const name of ['MutationObserver', 'PerformanceObserver', 'ReportingObserver'])
   g[name] = class { constructor(callback) { this._callback = callback; } observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } };
 g.PerformanceObserver.supportedEntryTypes = [];
 g.Image = class Image { constructor(width, height) {
@@ -1366,6 +1597,7 @@ Object.defineProperty(g, '__vireo', { value: {
     return 0;
   },
   setCurrentScript(h) { currentScript = h ? wrap(h) : null; return 0; },
+  layoutChanged() { if (resizeObservers.size) checkResizes(); return 0; },
   fetchDone(id, json) {
     const done = fetches.get(id);
     if (!done) return 0;

@@ -905,9 +905,14 @@ StyleResolver::StyleResolver()
 
 void StyleResolver::addStylesheet(Stylesheet sheet, Origin origin)
 {
-    for (auto& [name, declarations] : sheet.finalKeyframes)
+    addStylesheet(std::make_shared<const Stylesheet>(std::move(sheet)), origin);
+}
+
+void StyleResolver::addStylesheet(std::shared_ptr<const Stylesheet> sheet, Origin origin)
+{
+    for (const auto& [name, declarations] : sheet->finalKeyframes)
         m_finalKeyframes[name] = declarations; // later sheets win
-    m_sheets.push_back(std::make_unique<Stylesheet>(std::move(sheet)));
+    m_sheets.push_back(std::move(sheet));
     for (const Rule& rule : m_sheets.back()->rules)
         index(rule, origin);
 }

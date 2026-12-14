@@ -3,6 +3,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "talon/css/StyleResolver.h"
@@ -52,6 +53,8 @@ public:
     // empty when nothing is saved (or saving is off).
     virtual std::string loadStorage() = 0;
     virtual void saveStorage(const std::string& json) = 0;
+    // A <script> was put into the document by a script (not yet started).
+    virtual void scriptInserted(dom::Element& script) = 0;
 };
 
 class DomBindings {
@@ -62,6 +65,10 @@ public:
     // preventDefault().
     bool dispatch(const dom::Node* target, const std::string& type, bool bubbles = true);
     void setReadyState(const std::string& state);
+    // document.currentScript while a classic script runs (nullptr after).
+    void setCurrentScript(const dom::Node* script);
+    // After a relayout: ResizeObservers hear about size changes.
+    void layoutChanged() { callHook("layoutChanged"); }
     // A request finished: `result` is JSON {status, statusText, url,
     // headers: [[name, value]...], body} or {error}.
     void fetchDone(double id, const std::string& result);
@@ -78,6 +85,11 @@ public:
     dom::Document& document() { return m_document; }
     ScriptHost& host() { return m_host; }
     void changed() { ++m_document.version; }
+
+    // Scripts that have run or never will (innerHTML ones): each runs once.
+    std::unordered_set<const dom::Node*> startedScripts;
+    // Tells the host about scripts in a subtree just put in the document.
+    void inserted(dom::Node& node);
 
 private:
     double callHook(const char* name, const std::string& argument = {}, double number = 0);

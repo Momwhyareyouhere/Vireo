@@ -602,6 +602,7 @@ struct PositionedContext {
 struct BlockConstraints {
     std::optional<float> width;              // forced content width (flex items, absolute boxes)
     std::optional<float> height;             // forced content height
+    std::optional<float> percentHeightBase;  // the containing block's definite height, for height: N%
     bool shrinkToFit = false;                // inline-blocks, floats, absolute boxes
     bool root = false;                       // the root element
     FloatContext* floats = nullptr;          // the enclosing block formatting context
@@ -1032,8 +1033,13 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
         width = intrinsic->width;
     else if (specified)
         width = *specified;
-    else if (constraints.shrinkToFit)
-        width = std::min(maxContentWidth(box, ctx), containingWidth - box.margin.left - box.margin.right - extrasX);
+    else if (constraints.shrinkToFit) {
+        // min(max(min-content, available), max-content)
+        float available = containingWidth - box.margin.left - box.margin.right - extrasX;
+        width = maxContentWidth(box, ctx);
+        if (width > available)
+            width = std::max(available, std::min(width, minContentWidth(box, ctx)));
+    }
     else
         width = containingWidth - box.margin.left - box.margin.right - extrasX;
 
@@ -1077,6 +1083,16 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
         : (positionedBox || !constraints.positioned) ? &ownPositioned
                                                      : constraints.positioned;
 
+    // This box's height, if definite before its content is laid out: forced,
+    // or a length (a % needs a definite containing block). Children's
+    // percentage heights resolve against it.
+    std::optional<float> percentBase = constraints.root ? std::optional<float>(ctx.viewport.height) : constraints.percentHeightBase;
+    std::optional<float> definiteOwnHeight = constraints.height;
+    if (!definiteOwnHeight && !box.anonymous && !box.replaced) {
+        if (auto h = resolveLength(prop(s, "height"), fs, percentBase, ctx.viewport))
+            definiteOwnHeight = borderBoxSizing ? std::max(0.f, *h - extrasY) : *h;
+    }
+
     float contentHeight = 0;
     if (intrinsic) {
         contentHeight = intrinsic->height;
@@ -1086,11 +1102,7 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
     } else if (table) {
         contentHeight = layoutTable(*table, width, positioned);
     } else if (!box.anonymous && (isFlexContainer(s) || isGridContainer(s))) {
-        std::optional<float> definite = constraints.height;
-        if (!definite) {
-            if (auto h = resolveLength(prop(s, "height"), fs, std::nullopt, ctx.viewport))
-                definite = borderBoxSizing ? std::max(0.f, *h - extrasY) : *h;
-        }
+        std::optional<float> definite = definiteOwnHeight;
         contentHeight = isGridContainer(s) ? layoutGrid(box, ctx, definite, positioned) : layoutFlex(box, ctx, definite, positioned);
     } else {
         // Children, top to bottom. Adjacent sibling margins collapse; floats
@@ -1130,6 +1142,7 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
             }
 
             BlockConstraints childConstraints;
+            childConstraints.percentHeightBase = definiteOwnHeight;
             childConstraints.floats = floats;
             childConstraints.positioned = positioned;
             const std::string& textAlign = prop(s, "text-align");
@@ -1158,11 +1171,11 @@ void layoutBlock(LayoutBox& box, float containingX, float borderTop, float conta
     if (constraints.height) {
         contentHeight = *constraints.height;
     } else if (!box.anonymous && !box.replaced) {
-        if (auto height = resolveLength(prop(s, "height"), fs, std::nullopt, ctx.viewport))
-            contentHeight = borderBoxSizing ? std::max(0.f, *height - extrasY) : *height;
-        if (auto maxHeight = resolveLength(prop(s, "max-height"), fs, std::nullopt, ctx.viewport))
+        if (definiteOwnHeight)
+            contentHeight = *definiteOwnHeight;
+        if (auto maxHeight = resolveLength(prop(s, "max-height"), fs, percentBase, ctx.viewport))
             contentHeight = std::min(contentHeight, borderBoxSizing ? *maxHeight - extrasY : *maxHeight);
-        if (auto minHeight = resolveLength(prop(s, "min-height"), fs, std::nullopt, ctx.viewport))
+        if (auto minHeight = resolveLength(prop(s, "min-height"), fs, percentBase, ctx.viewport))
             contentHeight = std::max(contentHeight, borderBoxSizing ? *minHeight - extrasY : *minHeight);
     }
     box.content.height = std::max(0.f, contentHeight);
@@ -1491,13 +1504,16 @@ float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> defini
                     basis = contentSize(c, *v, !column);
             }
             if (!basis && (b.empty() || b == "auto")) {
-                auto size = column ? resolveLength(prop(cs, "height"), cfs, std::nullopt, ctx.viewport)
+                // A column container with a definite height is the base for % heights.
+                std::optional<float> heightBase = column && std::isfinite(containerMain) ? std::optional<float>(containerMain) : std::nullopt;
+                auto size = column ? resolveLength(prop(cs, "height"), cfs, heightBase, ctx.viewport)
                                    : resolveLength(prop(cs, "width"), cfs, containerWidth, ctx.viewport);
                 if (size)
                     basis = contentSize(c, *size, !column);
             }
             float minMain = 0;
-            if (auto v = resolveLength(prop(cs, column ? "min-height" : "min-width"), cfs, containerWidth, ctx.viewport)) {
+            std::optional<float> mainBase = column ? (std::isfinite(containerMain) ? std::optional<float>(containerMain) : std::nullopt) : std::optional<float>(containerWidth);
+            if (auto v = resolveLength(prop(cs, column ? "min-height" : "min-width"), cfs, mainBase, ctx.viewport)) {
                 minMain = contentSize(c, *v, !column);
             } else if (!column && !c.replaced) {
                 // Automatic minimum: don't shrink below the longest word, or
@@ -1510,7 +1526,7 @@ float layoutFlex(LayoutBox& box, const Context& ctx, std::optional<float> defini
                 }
             }
             item.minMain = minMain;
-            if (auto v = resolveLength(prop(cs, column ? "max-height" : "max-width"), cfs, containerWidth, ctx.viewport))
+            if (auto v = resolveLength(prop(cs, column ? "max-height" : "max-width"), cfs, mainBase, ctx.viewport))
                 item.maxMain = contentSize(c, *v, !column);
         } else if (!column) {
             item.minMain = minContentWidth(c, ctx);
@@ -2240,6 +2256,24 @@ public:
                         content = std::max(content, c.maxContent);
                 }
                 m_rows[i] = std::max(m_rows[i], content);
+            }
+        }
+        if (definiteHeight) {
+            // align-content: normal/stretch gives the space left to auto rows.
+            std::string alignContent = prop(m_style, "align-content");
+            if (alignContent.empty() || alignContent == "normal" || alignContent == "stretch") {
+                float used = m_rows.size() > 1 ? m_rowGap * static_cast<float>(m_rows.size() - 1) : 0;
+                std::vector<size_t> autoRows;
+                for (size_t i = 0; i < m_rows.size(); ++i) {
+                    used += m_rows[i];
+                    if (i < m_rowTracks.size() && m_rowTracks[i].max.kind == TrackBreadth::Kind::Auto)
+                        autoRows.push_back(i);
+                }
+                float free = *definiteHeight - used;
+                if (free > 0.5f && !autoRows.empty()) {
+                    for (size_t i : autoRows)
+                        m_rows[i] += free / static_cast<float>(autoRows.size());
+                }
             }
         }
         std::vector<float> rowStart = starts(m_rows, m_rowGap);

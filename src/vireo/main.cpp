@@ -7,6 +7,9 @@
 //   vireo --layout url               print engine internals (see --help)
 
 #include <iostream>
+#include <vector>
+#include <thread>
+#include <chrono>
 #include <iterator>
 #include <string>
 
@@ -44,6 +47,10 @@ void printUsage(std::ostream& out)
            "  --scroll=N         with --screenshot: start N pixels down the page\n"
            "  --headers          print the response status and headers (stderr)\n"
            "  --time             print timings for each step (stderr)\n"
+           "  --wait=MS          let the page's timers and requests run for MS\n"
+           "                     milliseconds before the output\n"
+           "  --eval=CODE        run JavaScript in the page (after --wait), print\n"
+           "                     the result\n"
            "  --version          print the version and exit\n"
            "  -h, --help         print this help and exit\n";
 }
@@ -89,6 +96,8 @@ int main(int argc, char** argv)
     std::string screenshotPath;
     float width = 1280, height = 800, scroll = 0;
     bool fullPage = false, showHeaders = false, showTime = false;
+    int waitMs = 0;
+    std::vector<std::string> evalCode;
     std::string target;
     std::vector<std::string> targets;
 
@@ -131,6 +140,10 @@ int main(int argc, char** argv)
                 showHeaders = true;
             } else if (arg == "--time") {
                 showTime = true;
+            } else if (arg.starts_with("--eval=")) {
+                evalCode.push_back(arg.substr(7));
+            } else if (arg.starts_with("--wait=")) {
+                waitMs = std::atoi(arg.c_str() + 7);
             } else if (arg.size() > 1 && arg[0] == '-') {
                 std::cerr << "vireo: unknown option '" << arg << "'\n";
                 printUsage(std::cerr);
@@ -186,6 +199,22 @@ int main(int argc, char** argv)
     }
     if (response.status >= 400)
         std::cerr << "vireo: server returned " << response.status << " " << response.reason << "\n";
+
+    // --wait: run the page like the window would (timers, requests).
+    if (waitMs > 0) {
+        auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitMs);
+        while (std::chrono::steady_clock::now() < until) {
+            page->deliverFetches();
+            page->runTimers();
+            page->afterScripts();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    for (const auto& code : evalCode) {
+        auto result = page->evaluateScript(code);
+        std::cout << (result ? *result : "error: " + result.error()) << "\n";
+        page->afterScripts();
+    }
 
     switch (output) {
     case Output::Source:

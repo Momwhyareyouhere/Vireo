@@ -62,6 +62,7 @@ std::string escapeHtml(std::string_view text)
 struct SheetSource {
     std::string text;
     std::optional<net::URL> url;
+    const dom::Element* element = nullptr;
 };
 
 void gatherStylesheets(const dom::Node& node, const net::URL& base, std::vector<SheetSource>& out)
@@ -69,7 +70,7 @@ void gatherStylesheets(const dom::Node& node, const net::URL& base, std::vector<
     if (node.isElement()) {
         const auto& element = static_cast<const dom::Element&>(node);
         if (element.tagName() == "style") {
-            out.push_back({ textContent(element), std::nullopt });
+            out.push_back({ textContent(element), std::nullopt, &element });
         } else if (element.tagName() == "link") {
             const std::string* rel = element.getAttribute("rel");
             const std::string* href = element.getAttribute("href");
@@ -78,12 +79,15 @@ void gatherStylesheets(const dom::Node& node, const net::URL& base, std::vector<
             bool isPrint = media && media->find("print") != std::string::npos && media->find("screen") == std::string::npos;
             if (isStylesheet && href && !isPrint) {
                 if (auto url = net::URL::parse(*href, &base))
-                    out.push_back({ {}, std::move(*url) });
+                    out.push_back({ {}, std::move(*url), &element });
             }
         }
     }
-    for (const auto& child : node.children())
+    for (const auto& child : node.children()) {
+        if (child->isElement() && static_cast<const dom::Element&>(*child).tagName() == "template")
+            continue;
         gatherStylesheets(*child, base, out);
+    }
 }
 
 // The URL an <img> shows: src, or else the first srcset candidate.
@@ -1286,6 +1290,7 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     if (scriptingEnabled() && !m_imageDocument) {
         start = Clock::now();
         runScripts(subresources != Subresources::None, options);
+        refreshStylesheets(); // what scripts added
         m_timings.scripts = millisecondsSince(start);
     }
 
@@ -1318,11 +1323,34 @@ void Page::build(Subresources subresources, const net::LoadOptions& options)
     m_timings.images = millisecondsSince(start);
 
     relayout();
+    m_retiredResolvers.clear();
     m_renderedVersion = m_document->version;
 }
 
+std::shared_ptr<const css::Stylesheet> Page::parseSheet(const std::string& css, const net::URL* base)
+{
+    auto sheet = css::parseStylesheet(css);
+    if (base) {
+        // url(...) in a stylesheet is relative to the stylesheet, not the page.
+        css::rewriteUrls(sheet, [&](std::string_view raw) {
+            auto absolute = net::URL::parse(raw, base);
+            return absolute ? absolute->serialize() : std::string(raw);
+        });
+    }
+    m_fontFaces.insert(m_fontFaces.end(), sheet.fontFaces.begin(), sheet.fontFaces.end());
+    return std::make_shared<const css::Stylesheet>(std::move(sheet));
+}
+
+namespace {
+std::string sheetKey(const SheetSource& source)
+{
+    return source.url ? "url " + source.url->serialize() : "css " + source.text;
+}
+} // namespace
+
 void Page::loadStylesheets(bool fetch, const net::LoadOptions& options)
 {
+    m_loadSubresources = fetch;
     std::vector<SheetSource> sources;
     gatherStylesheets(*m_document, m_response.url, sources);
 
@@ -1335,30 +1363,91 @@ void Page::loadStylesheets(bool fetch, const net::LoadOptions& options)
 
     size_t next = 0;
     for (const auto& source : sources) {
+        std::string key = sheetKey(source);
+        if (source.element && source.url)
+            m_linksDone.insert(source.element);
         if (!source.url) {
-            auto sheet = css::parseStylesheet(source.text);
-            m_fontFaces.insert(m_fontFaces.end(), sheet.fontFaces.begin(), sheet.fontFaces.end());
-            m_resolver->addStylesheet(std::move(sheet));
+            if (!m_sheetCache.contains(key))
+                m_sheetCache[key] = parseSheet(source.text, nullptr);
+        } else if (fetch) {
+            auto& css = responses[next++];
+            if (!css || css->status >= 400) {
+                std::cerr << "vireo: stylesheet " << source.url->serialize() << ": " << (css ? css->reason : css.error()) << "\n";
+                m_sheetsFailed.insert(key);
+                continue;
+            }
+            std::string encoding = text::normalizeEncodingLabel(css->charset());
+            m_sheetCache[key] = parseSheet(text::decodeToUtf8(css->body, encoding.empty() ? "utf-8" : encoding), &css->url);
+        } else {
             continue;
         }
-        if (!fetch)
-            continue;
-        auto& css = responses[next++];
-        if (!css || css->status >= 400) {
-            std::cerr << "vireo: stylesheet " << source.url->serialize() << ": " << (css ? css->reason : css.error()) << "\n";
-            continue;
-        }
-        std::string encoding = text::normalizeEncodingLabel(css->charset());
-        auto sheet = css::parseStylesheet(text::decodeToUtf8(css->body, encoding.empty() ? "utf-8" : encoding));
-        // url(...) in a stylesheet is relative to the stylesheet, not the page.
-        const net::URL& base = css->url;
-        css::rewriteUrls(sheet, [&](std::string_view raw) {
-            auto absolute = net::URL::parse(raw, &base);
-            return absolute ? absolute->serialize() : std::string(raw);
-        });
-        m_fontFaces.insert(m_fontFaces.end(), sheet.fontFaces.begin(), sheet.fontFaces.end());
-        m_resolver->addStylesheet(std::move(sheet));
+        m_sheetKeys.push_back(key);
+        m_resolver->addStylesheet(m_sheetCache[key]);
     }
+}
+
+bool Page::refreshStylesheets(bool fireEvents)
+{
+    if (!m_document || !m_resolver)
+        return false;
+    std::vector<SheetSource> sources;
+    gatherStylesheets(*m_document, m_response.url, sources);
+    std::vector<std::string> keys;
+    std::vector<std::pair<const dom::Element*, bool>> events; // link, loaded
+    for (const auto& source : sources) {
+        std::string key = sheetKey(source);
+        if (!source.url) {
+            if (!m_sheetCache.contains(key))
+                m_sheetCache[key] = parseSheet(source.text, nullptr);
+            keys.push_back(key);
+            continue;
+        }
+        if (m_sheetCache.contains(key)) {
+            keys.push_back(key);
+            if (fireEvents && source.element && m_linksDone.insert(source.element).second)
+                events.push_back({ source.element, true });
+        } else if (m_sheetsFailed.contains(key) || !m_loadSubresources) {
+            if (fireEvents && source.element && m_linksDone.insert(source.element).second)
+                events.push_back({ source.element, false });
+        } else if (m_sheetsLoading.insert(key).second) {
+            // Downloads in the background; the page restyles when it's here.
+            net::URL url = *source.url;
+            net::LoadOptions options = m_fetchOptions;
+            ++m_fetchRunning;
+            m_fetchThreads.emplace_back([this, url, key, options](std::stop_token stop) mutable {
+                options.stop = stop;
+                auto css = net::load(url, options);
+                if (!css || css->status >= 400) {
+                    finishBackground({ 0, key, FetchResult::Kind::Stylesheet, true });
+                    return;
+                }
+                std::string encoding = text::normalizeEncodingLabel(css->charset());
+                // key, then the text: "key\0css" (the URL is in the key)
+                finishBackground({ 0, key + '\0' + text::decodeToUtf8(css->body, encoding.empty() ? "utf-8" : encoding), FetchResult::Kind::Stylesheet });
+            });
+        }
+    }
+    bool changed = keys != m_sheetKeys;
+    if (changed) {
+        // A new resolver over the cached sheets; the old one lives until the
+        // page is restyled (styled nodes point into its sheets).
+        auto resolver = std::make_unique<css::StyleResolver>();
+        if (m_quirksMode) {
+            resolver->addStylesheet(css::parseStylesheet(
+                                        "table { white-space: normal; line-height: normal; font-weight: normal; font-size: medium;"
+                                        " font-variant: normal; font-style: normal; text-align: start }"),
+                                    css::Origin::UserAgent);
+        }
+        for (const auto& key : keys)
+            resolver->addStylesheet(m_sheetCache[key]);
+        m_retiredResolvers.push_back(std::move(m_resolver));
+        m_resolver = std::move(resolver);
+        m_sheetKeys = std::move(keys);
+        ++m_document->version;
+    }
+    for (const auto& [link, loaded] : events)
+        m_bindings->dispatch(link, loaded ? "load" : "error", false);
+    return changed;
 }
 
 // Downloads the @font-face fonts the page's text uses and hands them to
@@ -1867,6 +1956,28 @@ struct Page::ModuleCache {
     }
 };
 
+namespace {
+std::string scriptType(const dom::Element& e)
+{
+    const std::string* type = e.getAttribute("type");
+    std::string t = type ? *type : "";
+    for (char& c : t)
+        c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    return t;
+}
+bool isModuleScript(const dom::Element& e) { return scriptType(e) == "module"; }
+// Classic scripts (unless marked nomodule: we run modules) and modules.
+bool runnableScript(const dom::Element& e)
+{
+    std::string t = scriptType(e);
+    if (t == "module")
+        return true;
+    if (e.hasAttribute("nomodule"))
+        return false;
+    return t.empty() || t == "text/javascript" || t == "application/javascript" || t == "text/ecmascript" || t == "application/x-javascript";
+}
+} // namespace
+
 void Page::setStorageDirectory(std::filesystem::path directory)
 {
     std::lock_guard lock(g_storageMutex);
@@ -1965,6 +2076,7 @@ public:
         text << in.rdbuf();
         return text.str();
     }
+    void scriptInserted(dom::Element& script) override { m_page.scriptInserted(script); }
     void saveStorage(const std::string& json) override
     {
         std::filesystem::path file = storageFile(m_page.m_response.url);
@@ -1998,6 +2110,8 @@ void Page::flushForScripts(bool needLayout)
         return;
     if (!m_styled || m_styledVersion != m_document->version) {
         m_layout.reset();
+        if (m_bindings)
+            refreshStylesheets(false); // <style> the script just added counts
         m_styled = m_resolver->resolve(*m_document);
         m_styledVersion = m_document->version;
     }
@@ -2008,23 +2122,8 @@ void Page::flushForScripts(bool needLayout)
 void Page::runScripts(bool fetch, const net::LoadOptions& options)
 {
     // Scripts we can run: classic JavaScript (not modules, not templates).
-    auto scriptType = [](const dom::Element& e) {
-        const std::string* type = e.getAttribute("type");
-        std::string t = type ? *type : "";
-        for (char& c : t)
-            c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-        return t;
-    };
-    auto isModule = [&](const dom::Element& e) { return scriptType(e) == "module"; };
-    // Classic scripts (unless marked nomodule: we run modules) and modules.
-    auto runnable = [&](const dom::Element& e) {
-        std::string t = scriptType(e);
-        if (t == "module")
-            return true;
-        if (e.hasAttribute("nomodule"))
-            return false;
-        return t.empty() || t == "text/javascript" || t == "application/javascript" || t == "text/ecmascript" || t == "application/x-javascript";
-    };
+    auto isModule = isModuleScript;
+    auto runnable = runnableScript;
     auto collect = [&](std::vector<const dom::Element*>& out) {
         auto walk = [&](auto& self, const dom::Node& n) -> void {
             for (const auto& c : n.children()) {
@@ -2040,6 +2139,24 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
         };
         walk(walk, *m_document);
     };
+    // With scripting on, <noscript> is for browsers without it: browsers
+    // read its contents as plain text, never shown, so drop them.
+    {
+        std::vector<dom::Element*> noscripts;
+        auto findNoscript = [&](auto& self, dom::Node& n) -> void {
+            for (const auto& c : n.children()) {
+                if (c->isElement() && static_cast<dom::Element&>(*c).tagName() == "noscript")
+                    noscripts.push_back(static_cast<dom::Element*>(c.get()));
+                else
+                    self(self, *c);
+            }
+        };
+        findNoscript(findNoscript, *m_document);
+        for (dom::Element* e : noscripts) {
+            while (!e->children().empty())
+                e->removeChild(e->children().back().get());
+        }
+    }
     std::vector<const dom::Element*> scripts;
     collect(scripts);
 
@@ -2090,7 +2207,8 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
         auto url = net::URL::parse(specifier, baseUrl ? &*baseUrl : &documentUrl);
         return url ? std::optional(url->serialize()) : std::nullopt;
     };
-    auto modules = std::make_shared<ModuleCache>();
+    m_modules = std::make_shared<ModuleCache>();
+    auto modules = m_modules;
     modules->resolve = m_engine->resolveModule;
     modules->document = documentUrl;
     net::LoadOptions moduleOptions = m_fetchOptions;
@@ -2114,20 +2232,12 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
         m_fetchThreads.emplace_back([this, modules, moduleOptions, url, id](std::stop_token stop) mutable {
             moduleOptions.stop = stop;
             modules->prefetch({ url }, moduleOptions);
-            std::function<void()> wake;
-            {
-                std::lock_guard lock(m_fetchMutex);
-                m_fetchResults.push_back({ id, {}, true });
-                wake = m_fetchWake;
-            }
-            --m_fetchRunning;
-            if (wake)
-                wake();
+            finishBackground({ id, {}, FetchResult::Kind::Import });
         });
     };
 
     // Run scripts in document order; scripts that scripts add run after.
-    std::unordered_set<const dom::Element*> ran;
+    auto& ran = m_bindings->startedScripts;
     constexpr size_t kMaxScripts = 200;
     for (int round = 0; round < 5 && !scripts.empty(); ++round) {
         std::vector<net::URL> urls;
@@ -2176,10 +2286,9 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
             if (isModule(*script)) {
                 // A module is named by its URL (inline ones by the page's,
                 // made unique) so its imports resolve against it.
-                static int inlineModules = 0;
                 auto url = net::URL::parse(name, &m_response.url);
                 std::string moduleName = script->getAttribute("src") && url ? url->serialize()
-                                                                            : m_response.url.serialize(false) + "#module-" + std::to_string(++inlineModules);
+                                                                            : m_response.url.serialize(false) + "#module-" + std::to_string(++m_inlineModules);
                 modules->put(moduleName, source);
                 modules->prefetch({ moduleName }, moduleOptions); // its imports, in parallel
                 auto result = m_engine->evaluateModule(source, moduleName);
@@ -2187,7 +2296,9 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
                     std::cerr << "[error] " << result.error() << "\n";
                 continue;
             }
+            m_bindings->setCurrentScript(script);
             auto result = m_engine->evaluate(source, name);
+            m_bindings->setCurrentScript(nullptr);
             if (!result)
                 std::cerr << "[error] " << result.error() << "\n";
         }
@@ -2218,8 +2329,10 @@ void Page::runScripts(bool fetch, const net::LoadOptions& options)
     auto waitUntil = Clock::now() + std::chrono::seconds(3);
     while ((fetchesPending() || deliverFetches() > 0) && Clock::now() < waitUntil && !options.stop.stop_requested()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        if (deliverFetches() > 0)
+        if (deliverFetches() > 0) {
+            refreshStylesheets();
             runDueTimers();
+        }
     }
     m_forms->reindex();
     if (const dom::Element* title = findElement(*m_document, "title"))
@@ -2421,16 +2534,118 @@ int Page::deliverFetches()
     }
     if (results.empty() || !m_bindings)
         return 0;
-    for (const auto& r : results) {
-        if (r.import)
+    for (auto& r : results) {
+        if (r.kind == FetchResult::Kind::Import) {
             m_engine->finishImport(r.id);
-        else
+        } else if (r.kind == FetchResult::Kind::Stylesheet) {
+            size_t split = r.json.find('\0');
+            std::string key = r.json.substr(0, split);
+            m_sheetsLoading.erase(key);
+            if (r.failed || split == std::string::npos) {
+                m_sheetsFailed.insert(key);
+            } else {
+                auto url = net::URL::parse(key.substr(4));
+                m_sheetCache[key] = parseSheet(r.json.substr(split + 1), url ? &*url : nullptr);
+            }
+            ++m_document->version; // restyle; the link gets its load event
+        } else if (r.kind == FetchResult::Kind::Script) {
+            auto it = m_pendingScripts.find(r.id);
+            if (it == m_pendingScripts.end())
+                continue;
+            dom::Element* script = it->second;
+            m_pendingScripts.erase(it);
+            if (r.failed) {
+                m_bindings->dispatch(script, "error", false);
+                continue;
+            }
+            std::string name = net::URL::parse(*script->getAttribute("src"), &m_response.url)->serialize();
+            m_engine->beginTask();
+            if (isModuleScript(*script)) {
+                m_modules->put(name, r.json);
+                auto result = m_engine->evaluateModule(r.json, name);
+                if (!result)
+                    std::cerr << "[error] " << result.error() << "\n";
+            } else {
+                m_bindings->setCurrentScript(script);
+                auto result = m_engine->evaluate(r.json, name);
+                m_bindings->setCurrentScript(nullptr);
+                if (!result)
+                    std::cerr << "[error] " << result.error() << "\n";
+            }
+            m_bindings->dispatch(script, "load", false);
+        } else {
             m_bindings->fetchDone(r.id, r.json);
+        }
     }
     // Join threads that are done.
     if (m_fetchRunning == 0)
         m_fetchThreads.clear();
     return static_cast<int>(results.size());
+}
+
+void Page::finishBackground(FetchResult result)
+{
+    std::function<void()> wake;
+    {
+        std::lock_guard lock(m_fetchMutex);
+        m_fetchResults.push_back(std::move(result));
+        wake = m_fetchWake;
+    }
+    --m_fetchRunning;
+    if (wake)
+        wake();
+}
+
+void Page::scriptInserted(dom::Element& script)
+{
+    if (!m_engine || !runnableScript(script))
+        return;
+    const std::string* src = script.getAttribute("src");
+    if (!src) {
+        // Inline: runs right away (an empty one waits for its text).
+        std::string source = textContent(script);
+        if (source.empty())
+            return;
+        m_bindings->startedScripts.insert(&script);
+        if (isModuleScript(script)) {
+            std::string name = m_response.url.serialize(false) + "#module-" + std::to_string(++m_inlineModules);
+            m_modules->put(name, source);
+            if (auto result = m_engine->evaluateModule(source, name); !result)
+                std::cerr << "[error] " << result.error() << "\n";
+        } else {
+            m_bindings->setCurrentScript(&script);
+            if (auto result = m_engine->evaluate(source, "inline script"); !result)
+                std::cerr << "[error] " << result.error() << "\n";
+            m_bindings->setCurrentScript(nullptr);
+        }
+        return;
+    }
+    m_bindings->startedScripts.insert(&script);
+    double id = ++m_nextScript;
+    m_pendingScripts[id] = &script;
+    auto url = net::URL::parse(*src, &m_response.url);
+    ++m_fetchRunning;
+    if (!url || (url->scheme() == "file" && m_response.url.scheme() != "file")) {
+        finishBackground({ id, {}, FetchResult::Kind::Script, true });
+        return;
+    }
+    // Downloaded (with a module's imports) in the background.
+    net::LoadOptions options = m_fetchOptions;
+    bool module = isModuleScript(script);
+    auto modules = m_modules;
+    m_fetchThreads.emplace_back([this, id, url = *url, options, module, modules](std::stop_token stop) mutable {
+        options.stop = stop;
+        auto response = net::load(url, options);
+        if (!response || response->status >= 400) {
+            finishBackground({ id, {}, FetchResult::Kind::Script, true });
+            return;
+        }
+        if (module && modules) {
+            modules->put(url.serialize(), response->body);
+            modules->prefetch({ url.serialize() }, options);
+        }
+        finishBackground({ id, std::move(response->body), FetchResult::Kind::Script });
+    });
 }
 
 bool Page::fetchesPending() const
@@ -2466,15 +2681,25 @@ bool Page::afterScripts()
 {
     if (!m_document || m_document->version == m_renderedVersion)
         return false;
-    if (m_forms)
-        m_forms->reindex();
-    m_styled = m_resolver->resolve(*m_document);
-    m_styledVersion = m_document->version;
-    if (const dom::Element* title = findElement(*m_document, "title"))
-        m_title = collapseWhitespace(textContent(*title));
-    collectImages();
-    relayout();
-    m_renderedVersion = m_document->version;
+    // Resize observers may change the page again: a few rounds at most.
+    for (int round = 0; round < 3 && m_document->version != m_renderedVersion; ++round) {
+        if (m_forms)
+            m_forms->reindex();
+        if (m_bindings)
+            refreshStylesheets();
+        m_styled = m_resolver->resolve(*m_document);
+        m_styledVersion = m_document->version;
+        if (const dom::Element* title = findElement(*m_document, "title"))
+            m_title = collapseWhitespace(textContent(*title));
+        collectImages();
+        relayout();
+        m_retiredResolvers.clear();
+        m_renderedVersion = m_document->version;
+        if (m_bindings) {
+            m_bindings->layoutChanged();
+            m_engine->runJobs();
+        }
+    }
     return true;
 }
 

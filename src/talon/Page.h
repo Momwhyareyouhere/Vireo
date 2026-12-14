@@ -239,6 +239,18 @@ private:
     const dom::Node* hitNode(float x, float y, float scrollY) const;
     Interaction activate(const dom::Element& control);
     void loadStylesheets(bool fetch, const net::LoadOptions& options);
+    // Scripts add and remove <style> and <link>: rebuilds the style
+    // resolver when the page's stylesheets changed (new links download in
+    // the background and fire load/error). True if styles changed.
+    // fireEvents: false while a script is running (getComputedStyle...).
+    bool refreshStylesheets(bool fireEvents = true);
+    std::shared_ptr<const css::Stylesheet> parseSheet(const std::string& css, const net::URL* base);
+    std::unordered_map<std::string, std::shared_ptr<const css::Stylesheet>> m_sheetCache; // by key
+    std::unordered_set<std::string> m_sheetsLoading, m_sheetsFailed;
+    std::vector<std::string> m_sheetKeys; // the resolver's sheets, in order
+    std::unordered_set<const dom::Element*> m_linksDone; // got load/error
+    std::vector<std::unique_ptr<css::StyleResolver>> m_retiredResolvers; // until restyled
+    bool m_loadSubresources = false;
     void collectImages();
     void loadFonts(const net::LoadOptions& options);
     std::vector<css::FontFace> m_fontFaces; // from every stylesheet
@@ -276,12 +288,22 @@ private:
 
     // Requests from scripts, running in the background.
     struct FetchResult {
+        enum class Kind { Fetch, Import, Script, Stylesheet };
         double id;
-        std::string json;
-        bool import = false; // an import() whose modules are now downloaded
+        std::string json; // Script: its source
+        Kind kind = Kind::Fetch;
+        bool failed = false; // Script: couldn't be downloaded
     };
     void startFetch(double id, const script::FetchRequest& request);
+    // A finished background job: hand it over and wake the window.
+    void finishBackground(FetchResult result);
+    // Scripts that scripts add (<script src> downloads in the background).
+    void scriptInserted(dom::Element& script);
+    std::unordered_map<double, dom::Element*> m_pendingScripts;
+    double m_nextScript = 0;
+    int m_inlineModules = 0;
     struct ModuleCache;
+    std::shared_ptr<ModuleCache> m_modules;
     net::LoadOptions m_fetchOptions;
     mutable std::mutex m_fetchMutex;
     std::vector<FetchResult> m_fetchResults;

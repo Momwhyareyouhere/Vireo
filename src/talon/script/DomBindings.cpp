@@ -359,13 +359,25 @@ NATIVE(nInsert)
         return throwDom(ctx, "The node before which the new node is to be inserted is not a child of this node.", "NotFoundError");
     if (child == before)
         return JS_UNDEFINED;
+    std::vector<dom::Node*> added;
     if (child->isElement() && static_cast<dom::Element*>(child)->tagName() == "#document-fragment") {
-        while (!child->children().empty())
+        while (!child->children().empty()) {
+            added.push_back(child->children().front().get());
             parent->insertBefore(child->removeChild(child->children().front().get()), before);
+        }
     } else if (auto owned = b.document().take(child)) {
+        added.push_back(owned.get());
         parent->insertBefore(std::move(owned), before);
     }
     b.changed();
+    // Scripts now in the document run (inline ones right here).
+    bool connected = false;
+    for (dom::Node* a = parent; a; a = a->parent())
+        connected = connected || a == &b.document();
+    if (connected) {
+        for (dom::Node* n : added)
+            b.inserted(*n);
+    }
     return JS_UNDEFINED;
 }
 
@@ -447,8 +459,17 @@ NATIVE(nSetHtml)
         size_t i = parent->indexOf(n);
         reference = i + 1 < parent->children().size() ? parent->children()[i + 1].get() : nullptr;
     }
-    for (auto& node : html::parseFragment(html))
+    for (auto& node : html::parseFragment(html)) {
+        // Scripts from innerHTML never run.
+        auto mark = [&](auto& self, const dom::Node& n) -> void {
+            if (n.isElement() && static_cast<const dom::Element&>(n).tagName() == "script")
+                b.startedScripts.insert(&n);
+            for (const auto& c : n.children())
+                self(self, *c);
+        };
+        mark(mark, *node);
         parent->insertBefore(std::move(node), reference);
+    }
     if (where == "outer")
         b.document().keep(parent->removeChild(n));
     b.changed();
@@ -719,6 +740,28 @@ double DomBindings::callHook(const char* name, const std::string& argument, doub
     JS_FreeValue(ctx, global);
     m_engine.runJobs();
     return out;
+}
+
+void DomBindings::setCurrentScript(const dom::Node* script)
+{
+    callHook("setCurrentScript", {}, script ? handle(script) : 0);
+}
+
+void DomBindings::inserted(dom::Node& node)
+{
+    std::vector<dom::Element*> scripts;
+    auto walk = [&](auto& self, dom::Node& n) -> void {
+        if (n.isElement() && static_cast<dom::Element&>(n).tagName() == "script") {
+            if (!startedScripts.contains(&n))
+                scripts.push_back(static_cast<dom::Element*>(&n));
+            return;
+        }
+        for (const auto& c : n.children())
+            self(self, *c);
+    };
+    walk(walk, node);
+    for (dom::Element* script : scripts) // (running one may change the tree)
+        m_host.scriptInserted(*script);
 }
 
 bool DomBindings::dispatch(const dom::Node* target, const std::string& type, bool bubbles)
